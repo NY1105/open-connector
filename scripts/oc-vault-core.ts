@@ -653,7 +653,7 @@ export async function listVaultKeys(
   }
 
   const data = await callVaultAction(config, "vault.list_keys", input, options.fetcher);
-  const rawItems = Array.isArray(data.items) ? data.items : [];
+  const rawItems = Array.isArray(data.keys) ? data.keys : Array.isArray(data.items) ? data.items : [];
   const sanitized: VaultKeyListItem[] = [];
 
   for (const raw of rawItems) {

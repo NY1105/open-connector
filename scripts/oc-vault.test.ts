@@ -213,7 +213,7 @@ describe("executeOcVaultCli end-to-end", () => {
           ok: true,
           data: {
             scope: "personal",
-            items: [
+            keys: [
               {
                 name: "PFT_INGEST_TOKEN",
                 scope: "personal",
