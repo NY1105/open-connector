@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Open Connector Vault — Settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="options-page">
+      <header class="page-header">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">
+            <svg
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <circle cx="12" cy="11" r="2" />
+              <path d="M12 13v3" />
+            </svg>
+          </span>
+          <h1>Open Connector Vault</h1>
+        </div>
+        <span class="status-pill" id="connection-pill">Checking…</span>
+      </header>
+
+      <div class="banner" id="banner" hidden role="status"></div>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Allowed domains</h2>
+          <button type="button" class="btn" id="reset-domains-btn">Reset default</button>
+        </div>
+        <form class="inline-form" id="add-domain-form">
+          <input
+            type="text"
+            class="text-input"
+            id="domain-input"
+            placeholder="*.datax.io, localhost, *.ts.net"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Domain pattern"
+          />
+          <button type="submit" class="btn btn-primary">Add</button>
+        </form>
+        <ul class="tag-list" id="domain-list"></ul>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Vault server</h2>
+          <button type="button" class="btn" id="test-connection-btn">Test</button>
+        </div>
+        <form class="inline-form" id="vault-origin-form">
+          <input
+            type="url"
+            class="text-input"
+            id="vault-origin-input"
+            placeholder="https://open-connector.nicholasyan.site"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Vault origin URL"
+          />
+          <button type="submit" class="btn btn-primary">Save</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Session token (RAM only)</h2>
+          <span class="mode-badge" id="auth-mode-badge">Session cookie</span>
+        </div>
+        <form class="inline-form" id="session-token-form">
+          <input
+            type="password"
+            class="text-input"
+            id="session-token-input"
+            placeholder="Optional bearer token (oct_... or admin)"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Session bearer token"
+          />
+          <button type="submit" class="btn btn-primary">Set</button>
+          <button type="button" class="btn" id="clear-token-btn">Clear</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Clipboard auto-clear</h2>
+          <select class="select-input" id="clipboard-clear-select" aria-label="Clipboard clear delay">
+            <option value="30">30 seconds</option>
+            <option value="15">15 seconds</option>
+            <option value="60">60 seconds</option>
+            <option value="0">Off</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card" id="pinned-card" hidden>
+        <div class="card-head">
+          <h2>Pinned domain keys</h2>
+        </div>
+        <ul class="pinned-list" id="pinned-list"></ul>
+      </section>
+    </main>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>
