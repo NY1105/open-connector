@@ -9,7 +9,15 @@ import type { MarketplaceService } from "../../marketplace/marketplace-service.t
 import type { IProviderLoader } from "../../providers/provider-loader.ts";
 import type { SaasExecutionService } from "../../saas/saas-execution-service.ts";
 import type { VaultService } from "../../vault/vault-service.ts";
-import type { IRunLogStore, RunLog, RunLogCaller, RunLogListInput, RunLogPage } from "../storage/runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogCaller,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+} from "../storage/runtime-store.ts";
 
 import { ConnectionError } from "../../connection-error.ts";
 import { ExecutionError, ExecutionPolicyError } from "../../core/execution-error.ts";
@@ -291,6 +299,10 @@ export class ActionRunner {
 
   listRuns(input?: RunLogListInput): Promise<RunLogPage> {
     return this.options.runs.list(input);
+  }
+
+  getRunTrend(input?: RunLogTrendInput): Promise<RunLogTrend> {
+    return this.options.runs.trend(input);
   }
 
   getRun(id: string): Promise<RunLog | undefined> {

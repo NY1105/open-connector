@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 import { createAppI18n } from "./i18n";
-import { OverviewPage } from "./overview-page";
+import { createCallTrend, OverviewPage } from "./overview-page";
 
 describe("OverviewPage", () => {
   it("renders recent calls grouped by provider", () => {
@@ -106,6 +106,122 @@ describe("OverviewPage", () => {
 
     expect(markup).toContain("No call trend yet");
     expect(markup).toContain("No recent calls");
+  });
+});
+
+describe("createCallTrend", () => {
+  it("uses server-aggregated 30-day runTrend buckets even when data.runs only contains 50 runs from today", () => {
+    const todayRuns = Array.from({ length: 50 }, (_, index) => ({
+      ...run(`today-${index}`, true),
+      service: "linear",
+      actionId: "linear.call",
+      startedAt: `2026-12-18T08:${String(index).padStart(2, "0")}:00.000Z`,
+    }));
+
+    const trend = createCallTrend({
+      ...overviewData,
+      providers: [
+        provider("linear", "Linear", []),
+        provider("gmail", "Gmail", []),
+        provider("vault", "Vault", []),
+        provider("airtable", "Airtable", []),
+        provider("posthog", "PostHog", []),
+      ],
+      runs: todayRuns,
+      runTrend: {
+        days: 30,
+        startDay: "2026-11-19",
+        endDay: "2026-12-18",
+        buckets: [
+          { day: "2026-12-15", service: "linear", count: 674 },
+          { day: "2026-12-15", service: "gmail", count: 4 },
+          { day: "2026-12-16", service: "linear", count: 1703 },
+          { day: "2026-12-16", service: "gmail", count: 39 },
+          { day: "2026-12-16", service: "airtable", count: 21 },
+          { day: "2026-12-16", service: "posthog", count: 13 },
+          { day: "2026-12-17", service: "linear", count: 1532 },
+          { day: "2026-12-17", service: "gmail", count: 190 },
+          { day: "2026-12-17", service: "vault", count: 38 },
+          { day: "2026-12-17", service: "airtable", count: 29 },
+          { day: "2026-12-18", service: "linear", count: 447 },
+          { day: "2026-12-18", service: "gmail", count: 152 },
+          { day: "2026-12-18", service: "vault", count: 50 },
+        ],
+      },
+    });
+
+    expect(trend.days).toHaveLength(30);
+    expect(trend.days[0]?.dateKey).toBe("2026-11-19");
+    expect(trend.days[0]?.tick).toBe("11/19");
+    expect(trend.days.at(-1)?.dateKey).toBe("2026-12-18");
+    expect(trend.days.at(-1)?.tick).toBe("12/18");
+
+    expect(trend.series.map((item) => ({ service: item.service, name: item.name, total: item.total }))).toEqual([
+      { service: "linear", name: "Linear", total: 4356 },
+      { service: "gmail", name: "Gmail", total: 385 },
+      { service: "vault", name: "Vault", total: 88 },
+      { service: "airtable", name: "Airtable", total: 50 },
+    ]);
+
+    expect(trend.days.find((day) => day.dateKey === "2026-12-15")).toMatchObject({
+      series1: 674,
+      series2: 4,
+      series3: 0,
+      series4: 0,
+    });
+    expect(trend.days.find((day) => day.dateKey === "2026-12-17")).toMatchObject({
+      series1: 1532,
+      series2: 190,
+      series3: 38,
+      series4: 29,
+    });
+    expect(trend.days.find((day) => day.dateKey === "2026-12-18")).toMatchObject({
+      series1: 447,
+      series2: 152,
+      series3: 50,
+      series4: 0,
+    });
+  });
+
+  it("returns empty series when server runTrend has no buckets", () => {
+    const trend = createCallTrend({
+      ...overviewData,
+      runs: [],
+      runTrend: {
+        days: 30,
+        startDay: "2026-11-19",
+        endDay: "2026-12-18",
+        buckets: [],
+      },
+    });
+
+    expect(trend.days).toHaveLength(30);
+    expect(trend.series).toEqual([]);
+  });
+
+  it("falls back to data.runs when server omits runTrend", () => {
+    const now = new Date();
+    const todayIso = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 10, 0, 0).toISOString();
+    const yesterdayIso = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 10, 0, 0).toISOString();
+
+    const trend = createCallTrend({
+      ...overviewData,
+      providers: [provider("gmail", "Gmail", [])],
+      runs: [
+        { ...run("r1", true), service: "gmail", actionId: "gmail.list", startedAt: todayIso },
+        { ...run("r2", true), service: "gmail", actionId: "gmail.list", startedAt: yesterdayIso },
+      ],
+    });
+
+    expect(trend.days).toHaveLength(30);
+    expect(trend.series).toEqual([
+      expect.objectContaining({
+        service: "gmail",
+        name: "Gmail",
+        total: 2,
+      }),
+    ]);
+    expect(trend.days.filter((day) => day.series1 === 1)).toHaveLength(2);
   });
 });
 

@@ -314,6 +314,7 @@ export function createOpenApiDocument(options: OpenApiDocumentOptions = {}): Ope
           runtimePolicy: { type: "object" },
           runs: jsonSchema.array({ type: "object" }),
           runsNextCursor: jsonSchema.string(),
+          runTrend: { $ref: "#/components/schemas/RunLogTrend" },
           marketplace: { type: "object" },
           providerPreferences: jsonSchema.array({ type: "object" }),
         },
@@ -825,6 +826,7 @@ export function createOpenApiDocument(options: OpenApiDocumentOptions = {}): Ope
       },
     },
     "/api/runs": createRunsPath(),
+    "/api/runs/trend": createRunTrendPath(),
     "/api/runs/{id}": createRunDetailPath(),
     "/mcp": createMcpPath(),
     "/mcp/tools": getOperation("MCP", "List discovery-oriented MCP tool summaries.", {
@@ -1351,6 +1353,33 @@ export function createOpenApiDocument(options: OpenApiDocumentOptions = {}): Ope
             description: "Paginated action run list.",
           },
         ),
+        RunLogTrendBucket: jsonSchema.object(
+          {
+            day: jsonSchema.string({ description: "UTC calendar day in YYYY-MM-DD format." }),
+            service: jsonSchema.string({ description: "Provider service identifier." }),
+            count: jsonSchema.integer({ minimum: 1, description: "Number of runs on that day for the service." }),
+          },
+          {
+            required: ["day", "service", "count"],
+            description: "Daily run count for one service.",
+          },
+        ),
+        RunLogTrend: jsonSchema.object(
+          {
+            days: jsonSchema.integer({ minimum: 1, maximum: 90, description: "Number of UTC calendar days covered." }),
+            startDay: jsonSchema.string({ description: "Inclusive first UTC day in YYYY-MM-DD format." }),
+            endDay: jsonSchema.string({ description: "Inclusive last UTC day in YYYY-MM-DD format." }),
+            buckets: {
+              type: "array",
+              items: { $ref: "#/components/schemas/RunLogTrendBucket" },
+              description: "Non-zero daily per-service call counts within the window.",
+            },
+          },
+          {
+            required: ["days", "startDay", "endDay", "buckets"],
+            description: "Aggregated daily tool call trend.",
+          },
+        ),
       },
     },
   };
@@ -1855,6 +1884,35 @@ function createRunsPath(): Record<string, unknown> {
       ],
       responses: {
         200: jsonResponse(jsonSchema.object({ scope: jsonSchema.string(), deleted: jsonSchema.integer() })),
+        400: jsonResponse({ $ref: "#/components/schemas/ErrorResponse" }),
+      },
+    },
+  };
+}
+
+function createRunTrendPath(): Record<string, unknown> {
+  return {
+    get: {
+      tags: ["Runs"],
+      summary: "Aggregate daily action run counts by service.",
+      parameters: [
+        {
+          name: "days",
+          in: "query",
+          required: false,
+          schema: { type: "integer", minimum: 1, maximum: 90, default: 30 },
+          description: "Number of UTC calendar days to include, ending today (UTC).",
+        },
+        {
+          name: "scope",
+          in: "query",
+          required: false,
+          schema: scopeSchema,
+          description: "Only include runs made with a runtime token of this scope.",
+        },
+      ],
+      responses: {
+        200: jsonResponse({ $ref: "#/components/schemas/RunLogTrend" }),
         400: jsonResponse({ $ref: "#/components/schemas/ErrorResponse" }),
       },
     },

@@ -549,6 +549,49 @@ describe("D1RuntimeDatabase", () => {
     await expect(database.runLogStore.get("run-2")).resolves.toMatchObject({ id: "run-2" });
   });
 
+  it("aggregates 30-day daily run trends in D1 even when >50 runs occur today and raw rows are pruned", async () => {
+    const database = new D1RuntimeDatabase(new SqliteD1Database(), { runLimit: 55 });
+
+    await database.runLogStore.add({
+      ...createRun("old-1", "2026-12-01T08:00:00.000Z", "gmail.list", "gmail"),
+      scope: "personal",
+    });
+    await database.runLogStore.add(createRun("mid-1", "2026-12-16T08:00:00.000Z", "linear.list", "linear"));
+    await database.runLogStore.add(createRun("mid-2", "2026-12-17T08:00:00.000Z", "linear.list", "linear"));
+    for (let index = 0; index < 60; index += 1) {
+      const minute = String(index).padStart(2, "0");
+      await database.runLogStore.add(
+        createRun(`today-${index}`, `2026-12-18T08:${minute}:00.000Z`, "linear.list", "linear"),
+      );
+    }
+
+    const top50 = await database.runLogStore.list({ limit: 50 });
+    expect(top50.items).toHaveLength(50);
+    expect(top50.items.every((run) => run.startedAt.startsWith("2026-12-18"))).toBe(true);
+
+    const now = Date.parse("2026-12-18T12:00:00.000Z");
+    await expect(database.runLogStore.trend({ days: 30, now })).resolves.toEqual({
+      days: 30,
+      startDay: "2026-11-19",
+      endDay: "2026-12-18",
+      buckets: [
+        { day: "2026-12-01", service: "gmail", count: 1 },
+        { day: "2026-12-16", service: "linear", count: 1 },
+        { day: "2026-12-17", service: "linear", count: 1 },
+        { day: "2026-12-18", service: "linear", count: 60 },
+      ],
+    });
+
+    await expect(database.runLogStore.trend({ days: 30, scope: "personal", now })).resolves.toMatchObject({
+      buckets: [{ day: "2026-12-01", service: "gmail", count: 1 }],
+    });
+
+    await database.runLogStore.deleteByScope("personal");
+    await expect(database.runLogStore.trend({ days: 30, scope: "personal", now })).resolves.toMatchObject({
+      buckets: [],
+    });
+  });
+
   it("upserts the marketplace config and provider preferences", async () => {
     const database = new D1RuntimeDatabase(new SqliteD1Database(), { secretCodec: new AesGcmSecretCodec("saas-test") });
 
