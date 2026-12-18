@@ -27,13 +27,22 @@ export interface OverviewCallTrendChartProps {
 
 export function OverviewCallTrendChart(props: OverviewCallTrendChartProps): ReactNode {
   const t = useTranslate();
+  const maxDailyTotal = props.days.reduce((max, day) => {
+    let sum = 0;
+    for (const series of props.series) {
+      const value = day[series.dataKey];
+      if (typeof value === "number") sum += value;
+    }
+    return Math.max(max, sum);
+  }, 0);
+  const yAxisWidth = maxDailyTotal >= 10_000 ? 52 : maxDailyTotal >= 1_000 ? 44 : maxDailyTotal >= 100 ? 36 : 32;
 
   return (
     <ChartContainer config={props.config} className="overview-call-trend-chart">
-      <BarChart data={props.days} margin={{ top: 12, right: 8, left: -8, bottom: 0 }}>
+      <BarChart data={props.days} margin={{ top: 12, right: 8, left: 0, bottom: 0 }}>
         <CartesianGrid vertical={false} />
         <XAxis dataKey="tick" axisLine={false} tickLine={false} tickMargin={10} minTickGap={18} />
-        <YAxis allowDecimals={false} axisLine={false} tickLine={false} tickMargin={10} width={32} />
+        <YAxis allowDecimals={false} axisLine={false} tickLine={false} tickMargin={8} width={yAxisWidth} />
         <ChartTooltip
           cursor={{ fill: "color-mix(in oklab, var(--muted) 56%, transparent)" }}
           isAnimationActive={false}

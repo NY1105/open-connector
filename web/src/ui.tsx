@@ -223,6 +223,7 @@ interface BootstrapResponse {
   runtimePolicy?: RuntimePolicyState;
   runs?: AppData["runs"];
   runsNextCursor?: string;
+  runTrend?: AppData["runTrend"];
   marketplace?: MarketplaceState;
   providerPreferences?: ProviderPreference[];
 }
@@ -357,6 +358,7 @@ export async function loadConsoleBootstrap(
       runtimePolicy: bootstrap.runtimePolicy ?? emptyData.runtimePolicy,
       runs: bootstrap.runs ?? [],
       runsNextCursor: bootstrap.runsNextCursor,
+      runTrend: bootstrap.runTrend,
       marketplace: bootstrap.marketplace,
       providerPreferences: bootstrap.providerPreferences ?? [],
     },

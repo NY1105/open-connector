@@ -4,7 +4,13 @@ import type { ActionPolicySnapshot } from "./core/action-policy.ts";
 import type { ActionDefinition, ActionExecutor, ProviderDefinition, ResolvedCredential } from "./core/types.ts";
 import type { IProviderLoader } from "./providers/provider-loader.ts";
 import type { McpOutputMode } from "./server/mcp-settings.ts";
-import type { IRunLogStore, RunLog, RunLogPage } from "./server/storage/runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+} from "./server/storage/runtime-store.ts";
 import type { RuntimeGrant } from "./server/storage/runtime-token-service.ts";
 
 import { Client } from "@modelcontextprotocol/client";
@@ -15,6 +21,7 @@ import { ConnectionService } from "./connection-service.ts";
 import { ActionPolicyService, emptyPolicyRules } from "./core/action-policy.ts";
 import { createMcpServer, listMcpToolSummaries } from "./mcp.ts";
 import { ActionRunner } from "./server/actions/action-runner.ts";
+import { aggregateRunLogsTrend } from "./server/storage/runtime-store.ts";
 
 const echoAction: ActionDefinition = {
   id: "example.echo",
@@ -1150,6 +1157,10 @@ class MemoryRunLogStore implements IRunLogStore {
 
   async list(): Promise<RunLogPage> {
     return { items: this.runs };
+  }
+
+  async trend(input?: RunLogTrendInput): Promise<RunLogTrend> {
+    return aggregateRunLogsTrend(this.runs, input);
   }
 
   async deleteByScope(): Promise<number> {

@@ -247,6 +247,19 @@ export interface RunLogPage {
   nextCursor?: string;
 }
 
+export interface RunLogTrendBucket {
+  day: string;
+  service: string;
+  count: number;
+}
+
+export interface RunLogTrend {
+  days: number;
+  startDay: string;
+  endDay: string;
+  buckets: RunLogTrendBucket[];
+}
+
 export interface ExecutionResult {
   ok: boolean;
   output?: unknown;
@@ -272,6 +285,7 @@ export interface AppData {
   runtimePolicy?: RuntimePolicyState;
   runs: RunLog[];
   runsNextCursor?: string;
+  runTrend?: RunLogTrend;
   marketplace?: MarketplaceState;
   providerPreferences?: ProviderPreference[];
 }

@@ -72,6 +72,7 @@ import { CimdClient } from "./oauth/cimd-client.ts";
 import { resolveOAuthServerConfig } from "./oauth/config.ts";
 import { createOAuthRoutes } from "./oauth/routes.ts";
 import { ProxyRunner } from "./proxy/proxy-runner.ts";
+import { DEFAULT_RUN_TREND_DAYS } from "./storage/runtime-store.ts";
 
 /**
  * Import and evaluate the modules the /mcp and /docs routes defer to their first request. The Node server never
@@ -338,16 +339,25 @@ export class ConnectServer {
       }
       const includeOAuthConfigs = context.req.query("oauthConfigs") !== "0";
       const readState = async () => {
-        const [connections, oauthConfigList, saasSources, runtimeTokens, policySnapshot, runPage, providerPreferences] =
-          await Promise.all([
-            this.options.connections.listConnections(),
-            includeOAuthConfigs ? this.options.oauthClientConfigs.listConfigs() : Promise.resolve(undefined),
-            includeOAuthConfigs ? this.options.saasProject?.listSources() : Promise.resolve(undefined),
-            this.options.runtimeTokens.listTokens(),
-            this.getPolicySnapshot(context),
-            this.options.actions.listRuns({ limit: 50 }),
-            this.options.marketplace ? this.options.marketplace.listProviderPreferences() : Promise.resolve([]),
-          ]);
+        const [
+          connections,
+          oauthConfigList,
+          saasSources,
+          runtimeTokens,
+          policySnapshot,
+          runPage,
+          runTrend,
+          providerPreferences,
+        ] = await Promise.all([
+          this.options.connections.listConnections(),
+          includeOAuthConfigs ? this.options.oauthClientConfigs.listConfigs() : Promise.resolve(undefined),
+          includeOAuthConfigs ? this.options.saasProject?.listSources() : Promise.resolve(undefined),
+          this.options.runtimeTokens.listTokens(),
+          this.getPolicySnapshot(context),
+          this.options.actions.listRuns({ limit: 50 }),
+          this.options.actions.getRunTrend({ days: DEFAULT_RUN_TREND_DAYS }),
+          this.options.marketplace ? this.options.marketplace.listProviderPreferences() : Promise.resolve([]),
+        ]);
         const oauthConfigs = oauthConfigList?.map((config) => ({
           ...config,
           oauthSource: saasSources?.get(config.service) ?? { mode: "local" as const },
@@ -361,6 +371,7 @@ export class ConnectServer {
           runtimePolicy: policySnapshot.state,
           runs: runPage.items,
           runsNextCursor: runPage.nextCursor,
+          runTrend,
           marketplace: this.options.marketplace?.getState(),
           providerPreferences,
         };

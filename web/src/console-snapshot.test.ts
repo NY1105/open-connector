@@ -10,6 +10,12 @@ describe("toSnapshotData", () => {
       connections: [{ service: "github", authType: "api_key", metadata: {} }],
       oauthConfigs: [],
       runtimeTokens: [],
+      runTrend: {
+        days: 30,
+        startDay: "2025-12-03",
+        endDay: "2026-01-01",
+        buckets: [{ day: "2026-01-01", service: "vault", count: 1 }],
+      },
       runs: [
         {
           id: "run_1",
@@ -30,6 +36,7 @@ describe("toSnapshotData", () => {
 
     expect(snapshot).not.toHaveProperty("providers");
     expect(snapshot.connections).toEqual(data.connections);
+    expect(snapshot.runTrend).toEqual(data.runTrend);
     expect(snapshot.runs).toEqual([
       {
         id: "run_1",

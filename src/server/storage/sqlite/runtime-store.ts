@@ -28,7 +28,15 @@ import type {
 import type { RuntimeDatabase } from "../runtime-database.ts";
 import type { IRuntimePolicyStore, RuntimePolicyRecord } from "../runtime-policy-store.ts";
 import type { RuntimeRow } from "../runtime-sql.ts";
-import type { IRunLogStore, RunLog, RunLogListInput, RunLogPage, RunLogWriteResult } from "../runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+  RunLogWriteResult,
+} from "../runtime-store.ts";
 import type { IRuntimeTokenStore, RuntimeTokenRecord } from "../runtime-token-service.ts";
 import type { StatementSync } from "node:sqlite";
 
@@ -41,8 +49,10 @@ import { CustomMcpStore } from "../custom-mcp-store.ts";
 import { defaultMigrationSource } from "../migration-source.ts";
 import { SqlOAuthStateStore } from "../oauth-state-store.ts";
 import {
+  isMissingTableError,
   listRunLogs,
   parseJson,
+  queryRunLogTrend,
   readRunLogRow,
   readRuntimePolicyRow,
   readRuntimeTokenRow,
@@ -50,7 +60,7 @@ import {
   readString,
   runtimeTokenColumns,
 } from "../runtime-sql.ts";
-import { DEFAULT_RUN_LIMIT } from "../runtime-store.ts";
+import { DEFAULT_RUN_LIMIT, runLogUtcDay } from "../runtime-store.ts";
 import { SaasProjectStore } from "../saas-project-store.ts";
 import { SqlTriggerStore } from "../trigger-store.ts";
 import { SqlVaultStore } from "../vault-store.ts";
@@ -1036,26 +1046,35 @@ export class SqliteRunLogStore implements IRunLogStore {
     );
   }
 
+  async trend(input: RunLogTrendInput = {}): Promise<RunLogTrend> {
+    return queryRunLogTrend(
+      input,
+      () => "?",
+      (sql, values) => this.database.prepare(sql).all(...values),
+    );
+  }
+
   async deleteByScope(scope: string): Promise<number> {
-    return Number(this.database.prepare("delete from runs where scope = ?").run(scope).changes);
+    const deleted = Number(this.database.prepare("delete from runs where scope = ?").run(scope).changes);
+    try {
+      this.database.prepare("delete from run_daily_counts where scope = ?").run(scope);
+    } catch (error) {
+      if (!isMissingTableError(error, "run_daily_counts")) {
+        throw error;
+      }
+    }
+    return deleted;
   }
 }
 
 function insertRun(database: DatabaseSync, run: RunLog): void {
-  database
+  const serialized = JSON.stringify(run);
+  const inserted = database
     .prepare(
       `
       insert into runs (id, service, action_id, caller, started_at, completed_at, ok, value, scope)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict(id) do update set
-        scope = excluded.scope,
-        service = excluded.service,
-        action_id = excluded.action_id,
-        caller = excluded.caller,
-        started_at = excluded.started_at,
-        completed_at = excluded.completed_at,
-        ok = excluded.ok,
-        value = excluded.value
+      on conflict(id) do nothing
     `,
     )
     .run(
@@ -1066,8 +1085,58 @@ function insertRun(database: DatabaseSync, run: RunLog): void {
       run.startedAt,
       run.completedAt,
       run.ok ? 1 : 0,
-      JSON.stringify(run),
+      serialized,
       run.scope ?? null,
+    );
+
+  if (Number(inserted.changes) > 0) {
+    const day = runLogUtcDay(run.startedAt);
+    if (day) {
+      try {
+        database
+          .prepare(
+            `
+            insert into run_daily_counts (day, service, scope, run_count)
+            values (?, ?, ?, 1)
+            on conflict(day, service, scope) do update set
+              run_count = run_daily_counts.run_count + 1
+          `,
+          )
+          .run(day, run.service, run.scope ?? "");
+      } catch (error) {
+        if (!isMissingTableError(error, "run_daily_counts")) {
+          throw error;
+        }
+      }
+    }
+    return;
+  }
+
+  database
+    .prepare(
+      `
+      update runs set
+        scope = ?,
+        service = ?,
+        action_id = ?,
+        caller = ?,
+        started_at = ?,
+        completed_at = ?,
+        ok = ?,
+        value = ?
+      where id = ?
+    `,
+    )
+    .run(
+      run.scope ?? null,
+      run.service,
+      run.actionId,
+      run.caller,
+      run.startedAt,
+      run.completedAt,
+      run.ok ? 1 : 0,
+      serialized,
+      run.id,
     );
 }
 

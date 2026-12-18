@@ -4,10 +4,17 @@
 import type { OAuthClientConfig } from "../../oauth/oauth-client-config-service.ts";
 import type { ISecretCodec } from "../secrets/secret-codec-core.ts";
 import type { RuntimePolicyRecord } from "./runtime-policy-store.ts";
-import type { RunLog, RunLogListInput, RunLogPage } from "./runtime-store.ts";
+import type {
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendBucket,
+  RunLogTrendInput,
+} from "./runtime-store.ts";
 import type { RuntimeTokenRecord } from "./runtime-token-service.ts";
 
-import { decodeRunLogCursor, encodeRunLogCursor } from "./runtime-store.ts";
+import { decodeRunLogCursor, encodeRunLogCursor, resolveRunLogTrendWindow } from "./runtime-store.ts";
 
 /** One row a runtime store backend read back from its database driver. */
 export type RuntimeRow = Record<string, unknown>;
@@ -140,4 +147,111 @@ export async function listRunLogs(
     items,
     nextCursor: runs.length > limit && items.length > 0 ? encodeRunLogCursor(items[items.length - 1]) : undefined,
   };
+}
+
+/** Detect a missing-table SQL error across SQLite, Cloudflare D1, and PostgreSQL. */
+export function isMissingTableError(error: unknown, table: string): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const record = error as { code?: unknown; message?: unknown; cause?: unknown };
+  if (record.code === "42P01") {
+    return true;
+  }
+  const message = typeof record.message === "string" ? record.message.toLowerCase() : "";
+  const lowerTable = table.toLowerCase();
+  if (
+    message.includes(`no such table: ${lowerTable}`) ||
+    (message.includes(lowerTable) && message.includes("does not exist"))
+  ) {
+    return true;
+  }
+  return record.cause !== undefined && record.cause !== error && isMissingTableError(record.cause, table);
+}
+
+/**
+ * Query daily per-service call counts for the requested UTC day window.
+ *
+ * Reads the compact `run_daily_counts` rollup table so 30-day history survives `runs` retention pruning,
+ * falling back to grouping `runs` directly if the rollup migration has not been applied yet.
+ */
+export async function queryRunLogTrend(
+  input: RunLogTrendInput,
+  placeholder: (position: number) => string,
+  execute: (sql: string, values: Array<string | number>) => readonly RuntimeRow[] | Promise<readonly RuntimeRow[]>,
+): Promise<RunLogTrend> {
+  const window = resolveRunLogTrendWindow(input);
+  let rows: readonly RuntimeRow[];
+
+  try {
+    rows = await queryDailyCountTable(window.startDay, window.endDay, input.scope, placeholder, execute);
+  } catch (error) {
+    if (!isMissingTableError(error, "run_daily_counts")) {
+      throw error;
+    }
+    rows = await queryRunsTrendFallback(window.startIso, window.endExclusiveIso, input.scope, placeholder, execute);
+  }
+
+  const buckets: RunLogTrendBucket[] = rows
+    .map((row) => ({
+      day: readString(row, "day"),
+      service: readString(row, "service"),
+      count: readTrendCount(row, "run_count"),
+    }))
+    .filter((bucket) => bucket.count > 0);
+
+  return {
+    days: window.days,
+    startDay: window.startDay,
+    endDay: window.endDay,
+    buckets,
+  };
+}
+
+async function queryDailyCountTable(
+  startDay: string,
+  endDay: string,
+  scope: string | undefined,
+  placeholder: (position: number) => string,
+  execute: (sql: string, values: Array<string | number>) => readonly RuntimeRow[] | Promise<readonly RuntimeRow[]>,
+): Promise<readonly RuntimeRow[]> {
+  const values: Array<string | number> = [];
+  const bind = (value: string | number): string => placeholder(values.push(value));
+
+  if (scope !== undefined) {
+    const sql = `select day, service, run_count from run_daily_counts where scope = ${bind(scope)} and day >= ${bind(startDay)} and day <= ${bind(endDay)} order by day asc, service asc`;
+    return execute(sql, values);
+  }
+
+  const sql = `select day, service, cast(sum(run_count) as integer) as run_count from run_daily_counts where day >= ${bind(startDay)} and day <= ${bind(endDay)} group by day, service order by day asc, service asc`;
+  return execute(sql, values);
+}
+
+async function queryRunsTrendFallback(
+  startIso: string,
+  endExclusiveIso: string,
+  scope: string | undefined,
+  placeholder: (position: number) => string,
+  execute: (sql: string, values: Array<string | number>) => readonly RuntimeRow[] | Promise<readonly RuntimeRow[]>,
+): Promise<readonly RuntimeRow[]> {
+  const values: Array<string | number> = [];
+  const bind = (value: string | number): string => placeholder(values.push(value));
+  const conditions = [
+    `started_at >= ${bind(startIso)}`,
+    `started_at < ${bind(endExclusiveIso)}`,
+    "service is not null",
+  ];
+  if (scope !== undefined) {
+    conditions.push(`scope = ${bind(scope)}`);
+  }
+  const sql = `select substr(started_at, 1, 10) as day, service, cast(count(*) as integer) as run_count from runs where ${conditions.join(" and ")} group by substr(started_at, 1, 10), service order by day asc, service asc`;
+  return execute(sql, values);
+}
+
+function readTrendCount(row: RuntimeRow, key: string): number {
+  const value = row[key];
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return Number(value);
+  }
+  return readInteger(row, key);
 }

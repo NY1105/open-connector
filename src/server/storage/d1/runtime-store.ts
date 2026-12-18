@@ -27,7 +27,15 @@ import type {
 import type { RuntimeDatabase } from "../runtime-database.ts";
 import type { IRuntimePolicyStore, RuntimePolicyRecord } from "../runtime-policy-store.ts";
 import type { RuntimeRow } from "../runtime-sql.ts";
-import type { IRunLogStore, RunLog, RunLogListInput, RunLogPage, RunLogWriteResult } from "../runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+  RunLogWriteResult,
+} from "../runtime-store.ts";
 import type { IRuntimeTokenStore, RuntimeTokenRecord } from "../runtime-token-service.ts";
 
 import { parseRuntimeActionHttpResult } from "../../api/runtime-api.ts";
@@ -37,8 +45,10 @@ import { SqlConnectionStore } from "../connection-store.ts";
 import { CustomMcpStore } from "../custom-mcp-store.ts";
 import { SqlOAuthStateStore } from "../oauth-state-store.ts";
 import {
+  isMissingTableError,
   listRunLogs,
   parseJson,
+  queryRunLogTrend,
   readRunLogRow,
   readRuntimePolicyRow,
   readRuntimeTokenRow,
@@ -46,7 +56,7 @@ import {
   readString,
   runtimeTokenColumns,
 } from "../runtime-sql.ts";
-import { DEFAULT_RUN_LIMIT } from "../runtime-store.ts";
+import { DEFAULT_RUN_LIMIT, runLogUtcDay } from "../runtime-store.ts";
 import { SaasProjectStore } from "../saas-project-store.ts";
 import { SqlTriggerStore } from "../trigger-store.ts";
 import { SqlVaultStore } from "../vault-store.ts";
@@ -866,20 +876,13 @@ export class D1RunLogStore implements IRunLogStore {
   }
 
   async add(run: RunLog): Promise<RunLogWriteResult> {
-    await this.database
+    const serialized = JSON.stringify(run);
+    const insertResult = await this.database
       .prepare(
         `
         insert into runs (id, service, action_id, caller, started_at, completed_at, ok, value, scope)
         values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict(id) do update set
-          scope = excluded.scope,
-          service = excluded.service,
-          action_id = excluded.action_id,
-          caller = excluded.caller,
-          started_at = excluded.started_at,
-          completed_at = excluded.completed_at,
-          ok = excluded.ok,
-          value = excluded.value
+        on conflict(id) do nothing
       `,
       )
       .bind(
@@ -890,10 +893,61 @@ export class D1RunLogStore implements IRunLogStore {
         run.startedAt,
         run.completedAt,
         run.ok ? 1 : 0,
-        JSON.stringify(run),
+        serialized,
         run.scope ?? null,
       )
       .run();
+
+    if ((insertResult.meta.changes ?? 0) > 0) {
+      const day = runLogUtcDay(run.startedAt);
+      if (day) {
+        try {
+          await this.database
+            .prepare(
+              `
+              insert into run_daily_counts (day, service, scope, run_count)
+              values (?, ?, ?, 1)
+              on conflict(day, service, scope) do update set
+                run_count = run_daily_counts.run_count + 1
+            `,
+            )
+            .bind(day, run.service, run.scope ?? "")
+            .run();
+        } catch (error) {
+          if (!isMissingTableError(error, "run_daily_counts")) {
+            throw error;
+          }
+        }
+      }
+    } else {
+      await this.database
+        .prepare(
+          `
+          update runs set
+            scope = ?,
+            service = ?,
+            action_id = ?,
+            caller = ?,
+            started_at = ?,
+            completed_at = ?,
+            ok = ?,
+            value = ?
+          where id = ?
+        `,
+        )
+        .bind(
+          run.scope ?? null,
+          run.service,
+          run.actionId,
+          run.caller,
+          run.startedAt,
+          run.completedAt,
+          run.ok ? 1 : 0,
+          serialized,
+          run.id,
+        )
+        .run();
+    }
 
     try {
       await this.database
@@ -938,8 +992,29 @@ export class D1RunLogStore implements IRunLogStore {
     );
   }
 
+  async trend(input: RunLogTrendInput = {}): Promise<RunLogTrend> {
+    return queryRunLogTrend(
+      input,
+      () => "?",
+      async (sql, values) => {
+        const { results } = await this.database
+          .prepare(sql)
+          .bind(...values)
+          .all<RuntimeRow>();
+        return results;
+      },
+    );
+  }
+
   async deleteByScope(scope: string): Promise<number> {
     const result = await this.database.prepare("delete from runs where scope = ?").bind(scope).run();
+    try {
+      await this.database.prepare("delete from run_daily_counts where scope = ?").bind(scope).run();
+    } catch (error) {
+      if (!isMissingTableError(error, "run_daily_counts")) {
+        throw error;
+      }
+    }
     return result.meta.changes ?? 0;
   }
 }
