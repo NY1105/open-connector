@@ -9,6 +9,7 @@ const projectConfigs: TypecheckProject[] = [
   { name: "src", path: "src/tsconfig.json" },
   { name: "scripts", path: "scripts/tsconfig.json" },
   { name: "examples", path: "examples/tsconfig.json" },
+  { name: "vault-extension", path: "extensions/vault-chrome/tsconfig.json" },
 ];
 
 interface TypecheckProject {
