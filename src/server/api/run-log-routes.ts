@@ -1,11 +1,11 @@
 import type { ActionRunner } from "../actions/action-runner.ts";
-import type { RunLogCaller, RunLogListInput } from "../storage/runtime-store.ts";
+import type { RunLogCaller, RunLogListInput, RunLogTrendInput } from "../storage/runtime-store.ts";
 import type { Context } from "hono";
 
 import { Hono } from "hono";
 import { optionalString } from "../../core/cast.ts";
 import { isScope } from "../../core/scope.ts";
-import { decodeRunLogCursor } from "../storage/runtime-store.ts";
+import { DEFAULT_RUN_TREND_DAYS, MAX_RUN_TREND_DAYS, decodeRunLogCursor } from "../storage/runtime-store.ts";
 import { jsonError } from "./http-utils.ts";
 
 export interface RunLogRoutesOptions {
@@ -82,6 +82,35 @@ function readRunLogListInput(context: Context): RunLogListQuery {
   return { ok: true, input };
 }
 
+type RunLogTrendQuery =
+  | {
+      ok: true;
+      input: RunLogTrendInput;
+    }
+  | {
+      ok: false;
+      message: string;
+    };
+
+function readRunLogTrendInput(context: Context): RunLogTrendQuery {
+  const rawDays = optionalString(context.req.query("days"));
+  const days = rawDays === undefined ? DEFAULT_RUN_TREND_DAYS : Number(rawDays);
+  if (!Number.isInteger(days) || days < 1 || days > MAX_RUN_TREND_DAYS) {
+    return { ok: false, message: `days must be an integer between 1 and ${MAX_RUN_TREND_DAYS}.` };
+  }
+
+  const input: RunLogTrendInput = { days };
+  const scope = optionalString(context.req.query("scope"));
+  if (scope !== undefined) {
+    if (!isScope(scope)) {
+      return { ok: false, message: "scope is invalid." };
+    }
+    input.scope = scope;
+  }
+
+  return { ok: true, input };
+}
+
 /** Action execution run log query and inspection routes. */
 export function createRunLogRoutes({ actions }: RunLogRoutesOptions): Hono {
   const app = new Hono();
@@ -93,6 +122,15 @@ export function createRunLogRoutes({ actions }: RunLogRoutesOptions): Hono {
     }
 
     return context.json(await actions.listRuns(query.input));
+  });
+
+  app.get("/runs/trend", async (context) => {
+    const query = readRunLogTrendInput(context);
+    if (!query.ok) {
+      return jsonError(context, 400, "invalid_input", query.message);
+    }
+
+    return context.json(await actions.getRunTrend(query.input));
   });
 
   /** Remove every run of one scope, for example when a tenant is offboarded. A scope is required. */

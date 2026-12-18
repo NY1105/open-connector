@@ -98,6 +98,7 @@ describe("SqliteRuntimeDatabase", () => {
       "0026_vault_folders.sql",
       "0027_vault_folder_unique.sql",
       "0028_vault_webauthn.sql",
+      "0029_run_daily_counts.sql",
     ];
     expect(entries.filter((entry) => entry.message === "sqlite migration started")).toEqual(
       migrations.map((migration) => ({ fields: { migration }, message: "sqlite migration started" })),
@@ -575,6 +576,91 @@ describe("SqliteRuntimeDatabase", () => {
     expect((await database.runLogStore.list()).items.map((run) => run.id)).toEqual(["run-none", "run-b"]);
     await expect(database.runLogStore.deleteByScope("tenant-a")).resolves.toBe(0);
     database.close();
+  });
+
+  it("aggregates multi-day run trends across retention pruning, duplicate upserts, and scope purges", async () => {
+    const database = new SqliteRuntimeDatabase(await createDatabasePath(), { runLimit: 3 });
+
+    await database.runLogStore.add({
+      ...createRun("run-d1-a", "2026-12-10T05:00:00.000Z", "gmail.list", "gmail"),
+      scope: "tenant-a",
+    });
+    await database.runLogStore.add(createRun("run-d2-a", "2026-12-15T10:00:00.000Z", "linear.list", "linear"));
+    await database.runLogStore.add(createRun("run-d2-b", "2026-12-15T11:00:00.000Z", "linear.list", "linear"));
+    // Duplicate id updates the existing run row without double-counting the daily rollup.
+    await database.runLogStore.add({
+      ...createRun("run-d2-b", "2026-12-15T11:00:00.000Z", "linear.list", "linear"),
+      durationMs: 42,
+    });
+    // Add 4 more runs on later days so earlier raw runs are pruned by runLimit: 3.
+    await database.runLogStore.add(createRun("run-d3-a", "2026-12-17T08:00:00.000Z", "linear.list", "linear"));
+    await database.runLogStore.add(createRun("run-d4-a", "2026-12-18T08:00:00.000Z", "gmail.list", "gmail"));
+    await database.runLogStore.add(createRun("run-d4-b", "2026-12-18T09:00:00.000Z", "linear.list", "linear"));
+    await database.runLogStore.add(createRun("run-d4-c", "2026-12-18T10:00:00.000Z", "linear.list", "linear"));
+
+    // Only 3 raw runs remain in `runs`, all on 2026-12-18.
+    const recent = await database.runLogStore.list({ limit: 50 });
+    expect(recent.items.map((run) => run.id)).toEqual(["run-d4-c", "run-d4-b", "run-d4-a"]);
+
+    const now = Date.parse("2026-12-18T12:00:00.000Z");
+    await expect(database.runLogStore.trend({ days: 30, now })).resolves.toEqual({
+      days: 30,
+      startDay: "2026-11-19",
+      endDay: "2026-12-18",
+      buckets: [
+        { day: "2026-12-10", service: "gmail", count: 1 },
+        { day: "2026-12-15", service: "linear", count: 2 },
+        { day: "2026-12-17", service: "linear", count: 1 },
+        { day: "2026-12-18", service: "gmail", count: 1 },
+        { day: "2026-12-18", service: "linear", count: 2 },
+      ],
+    });
+
+    await expect(database.runLogStore.trend({ days: 30, scope: "tenant-a", now })).resolves.toMatchObject({
+      buckets: [{ day: "2026-12-10", service: "gmail", count: 1 }],
+    });
+
+    await database.runLogStore.deleteByScope("tenant-a");
+    await expect(database.runLogStore.trend({ days: 30, scope: "tenant-a", now })).resolves.toMatchObject({
+      buckets: [],
+    });
+    await expect(database.runLogStore.trend({ days: 30, now })).resolves.toMatchObject({
+      buckets: [
+        { day: "2026-12-15", service: "linear", count: 2 },
+        { day: "2026-12-17", service: "linear", count: 1 },
+        { day: "2026-12-18", service: "gmail", count: 1 },
+        { day: "2026-12-18", service: "linear", count: 2 },
+      ],
+    });
+
+    database.close();
+  });
+
+  it("falls back to grouping the runs table when run_daily_counts has not been migrated yet", async () => {
+    const raw = new DatabaseSync(":memory:");
+    for (const migration of [
+      "0001_runtime.sql",
+      "0002_run_service.sql",
+      "0004_action_run_audit.sql",
+      "0005_run_retention.sql",
+      "0023_scope.sql",
+    ]) {
+      raw.exec(readFileSync(new URL(`../../../../migrations/${migration}`, import.meta.url), "utf8"));
+    }
+    const store = new SqliteRunLogStore(raw, 100);
+    await store.add(createRun("run-1", "2026-12-16T08:00:00.000Z", "linear.list", "linear"));
+    await store.add(createRun("run-2", "2026-12-18T08:00:00.000Z", "gmail.list", "gmail"));
+
+    await expect(store.trend({ days: 7, now: Date.parse("2026-12-18T12:00:00.000Z") })).resolves.toEqual({
+      days: 7,
+      startDay: "2026-12-12",
+      endDay: "2026-12-18",
+      buckets: [
+        { day: "2026-12-16", service: "linear", count: 1 },
+        { day: "2026-12-18", service: "gmail", count: 1 },
+      ],
+    });
+    raw.close();
   });
 
   it("keeps an inserted run when retention cleanup fails", async () => {

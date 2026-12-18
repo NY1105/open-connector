@@ -214,19 +214,19 @@ export function OverviewPage(props: OverviewPageProps): ReactNode {
   );
 }
 
-interface CallTrend {
+export interface CallTrend {
   days: CallTrendDay[];
   series: CallTrendSeries[];
   config: ChartConfig;
 }
 
-interface CallTrendDay {
+export interface CallTrendDay {
   dateKey: string;
   tick: string;
   [seriesKey: string]: string | number;
 }
 
-interface CallTrendSeries {
+export interface CallTrendSeries {
   service: string;
   dataKey: string;
   name: string;
@@ -241,36 +241,28 @@ interface RecentCall {
   provider?: ProviderDefinition;
 }
 
-function createCallTrend(data: AppData): CallTrend {
+/** Build the 30-day stacked call trend from server-aggregated daily buckets, falling back to recent runs. */
+export function createCallTrend(data: AppData): CallTrend {
   const providers = new Map(data.providers.map((provider) => [provider.service, provider]));
-  const endDate = getCallTrendEndDate(data.runs);
-  const startDate = addLocalDays(endDate, 1 - callTrendDayCount);
-  const days: CallTrendDay[] = [];
+  const days = data.runTrend
+    ? createUtcTrendDays(data.runTrend.startDay, data.runTrend.days)
+    : createLocalTrendDays(data.runs);
   const serviceTotals = new Map<string, number>();
   const serviceDayCounts = new Map<string, Map<string, number>>();
-
-  for (let index = 0; index < callTrendDayCount; index += 1) {
-    const date = addLocalDays(startDate, index);
-    days.push({
-      dateKey: formatLocalDateKey(date),
-      tick: formatCallTrendTick(date),
-    });
-  }
-
   const dayKeys = new Set(days.map((day) => day.dateKey));
-  for (const run of data.runs) {
-    const date = startOfLocalDay(new Date(run.startedAt));
-    const dateKey = formatLocalDateKey(date);
-    if (!dayKeys.has(dateKey)) continue;
 
-    serviceTotals.set(run.service, (serviceTotals.get(run.service) ?? 0) + 1);
-
-    let dayCounts = serviceDayCounts.get(run.service);
-    if (!dayCounts) {
-      dayCounts = new Map();
-      serviceDayCounts.set(run.service, dayCounts);
+  if (data.runTrend) {
+    for (const bucket of data.runTrend.buckets) {
+      if (bucket.count <= 0 || !dayKeys.has(bucket.day)) continue;
+      addServiceDayCount(serviceTotals, serviceDayCounts, bucket.service, bucket.day, bucket.count);
     }
-    dayCounts.set(dateKey, (dayCounts.get(dateKey) ?? 0) + 1);
+  } else {
+    for (const run of data.runs) {
+      const date = startOfLocalDay(new Date(run.startedAt));
+      const dateKey = formatLocalDateKey(date);
+      if (!dayKeys.has(dateKey)) continue;
+      addServiceDayCount(serviceTotals, serviceDayCounts, run.service, dateKey, 1);
+    }
   }
 
   const series = [...serviceTotals.entries()]
@@ -302,6 +294,63 @@ function createCallTrend(data: AppData): CallTrend {
     series,
     config: Object.fromEntries(series.map((item) => [item.dataKey, { label: item.name, color: item.color }])),
   };
+}
+
+function addServiceDayCount(
+  serviceTotals: Map<string, number>,
+  serviceDayCounts: Map<string, Map<string, number>>,
+  service: string,
+  dateKey: string,
+  count: number,
+): void {
+  serviceTotals.set(service, (serviceTotals.get(service) ?? 0) + count);
+  let dayCounts = serviceDayCounts.get(service);
+  if (!dayCounts) {
+    dayCounts = new Map();
+    serviceDayCounts.set(service, dayCounts);
+  }
+  dayCounts.set(dateKey, (dayCounts.get(dateKey) ?? 0) + count);
+}
+
+function createUtcTrendDays(startDay: string, count: number): CallTrendDay[] {
+  const dayCount = Math.max(1, count);
+  const parsed = parseUtcDateKey(startDay);
+  if (!parsed) {
+    return createLocalTrendDays([]);
+  }
+  const days: CallTrendDay[] = [];
+  for (let index = 0; index < dayCount; index += 1) {
+    const date = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + index));
+    days.push({
+      dateKey: `${date.getUTCFullYear()}-${padDatePart(date.getUTCMonth() + 1)}-${padDatePart(date.getUTCDate())}`,
+      tick: `${padDatePart(date.getUTCMonth() + 1)}/${padDatePart(date.getUTCDate())}`,
+    });
+  }
+  return days;
+}
+
+function parseUtcDateKey(dateKey: string): { year: number; month: number; day: number } | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
+  if (!match) return undefined;
+  return {
+    year: Number(match[1]),
+    month: Number(match[2]),
+    day: Number(match[3]),
+  };
+}
+
+function createLocalTrendDays(runs: AppData["runs"]): CallTrendDay[] {
+  const endDate = getCallTrendEndDate(runs);
+  const startDate = addLocalDays(endDate, 1 - callTrendDayCount);
+  const days: CallTrendDay[] = [];
+  for (let index = 0; index < callTrendDayCount; index += 1) {
+    const date = addLocalDays(startDate, index);
+    days.push({
+      dateKey: formatLocalDateKey(date),
+      tick: formatCallTrendTick(date),
+    });
+  }
+  return days;
 }
 
 function createRecentCalls(data: AppData): RecentCall[] {

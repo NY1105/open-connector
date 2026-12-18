@@ -29,7 +29,15 @@ import type {
 import type { RuntimeDatabase } from "../runtime-database.ts";
 import type { IRuntimePolicyStore, RuntimePolicyRecord } from "../runtime-policy-store.ts";
 import type { RuntimeRow } from "../runtime-sql.ts";
-import type { IRunLogStore, RunLog, RunLogListInput, RunLogPage, RunLogWriteResult } from "../runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+  RunLogWriteResult,
+} from "../runtime-store.ts";
 import type { IRuntimeTokenStore, RuntimeTokenRecord } from "../runtime-token-service.ts";
 import type { PoolClient } from "pg";
 
@@ -41,8 +49,10 @@ import { SqlConnectionStore } from "../connection-store.ts";
 import { CustomMcpStore } from "../custom-mcp-store.ts";
 import { SqlOAuthStateStore } from "../oauth-state-store.ts";
 import {
+  isMissingTableError,
   listRunLogs,
   parseJson,
+  queryRunLogTrend,
   readRunLogRow,
   readRuntimePolicyRow,
   readRuntimeTokenRow,
@@ -50,7 +60,7 @@ import {
   readString,
   runtimeTokenColumns,
 } from "../runtime-sql.ts";
-import { DEFAULT_RUN_LIMIT } from "../runtime-store.ts";
+import { DEFAULT_RUN_LIMIT, runLogUtcDay } from "../runtime-store.ts";
 import { SaasProjectStore } from "../saas-project-store.ts";
 import { SqlTriggerStore } from "../trigger-store.ts";
 import { SqlVaultStore } from "../vault-store.ts";
@@ -1020,19 +1030,12 @@ class PostgresRunLogStore implements IRunLogStore {
   }
 
   async add(run: RunLog): Promise<RunLogWriteResult> {
-    await this.pool.query(
+    const serialized = JSON.stringify(run);
+    const insertResult = await this.pool.query(
       `
         insert into runs (id, service, action_id, caller, started_at, completed_at, ok, value, scope)
         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        on conflict(id) do update set
-          scope = excluded.scope,
-          service = excluded.service,
-          action_id = excluded.action_id,
-          caller = excluded.caller,
-          started_at = excluded.started_at,
-          completed_at = excluded.completed_at,
-          ok = excluded.ok,
-          value = excluded.value
+        on conflict(id) do nothing
       `,
       [
         run.id,
@@ -1042,10 +1045,57 @@ class PostgresRunLogStore implements IRunLogStore {
         run.startedAt,
         run.completedAt,
         run.ok ? 1 : 0,
-        JSON.stringify(run),
+        serialized,
         run.scope ?? null,
       ],
     );
+
+    if ((insertResult.rowCount ?? 0) > 0) {
+      const day = runLogUtcDay(run.startedAt);
+      if (day) {
+        try {
+          await this.pool.query(
+            `
+              insert into run_daily_counts (day, service, scope, run_count)
+              values ($1, $2, $3, 1)
+              on conflict(day, service, scope) do update set
+                run_count = run_daily_counts.run_count + 1
+            `,
+            [day, run.service, run.scope ?? ""],
+          );
+        } catch (error) {
+          if (!isMissingTableError(error, "run_daily_counts")) {
+            throw error;
+          }
+        }
+      }
+    } else {
+      await this.pool.query(
+        `
+          update runs set
+            scope = $1,
+            service = $2,
+            action_id = $3,
+            caller = $4,
+            started_at = $5,
+            completed_at = $6,
+            ok = $7,
+            value = $8
+          where id = $9
+        `,
+        [
+          run.scope ?? null,
+          run.service,
+          run.actionId,
+          run.caller,
+          run.startedAt,
+          run.completedAt,
+          run.ok ? 1 : 0,
+          serialized,
+          run.id,
+        ],
+      );
+    }
 
     try {
       await this.pool.query(
@@ -1080,8 +1130,24 @@ class PostgresRunLogStore implements IRunLogStore {
     );
   }
 
+  async trend(input: RunLogTrendInput = {}): Promise<RunLogTrend> {
+    return queryRunLogTrend(
+      input,
+      (position) => `$${position}`,
+      async (sql, values) => (await this.pool.query<RuntimeRow>(sql, values)).rows,
+    );
+  }
+
   async deleteByScope(scope: string): Promise<number> {
-    return (await this.pool.query("delete from runs where scope = $1", [scope])).rowCount ?? 0;
+    const deleted = (await this.pool.query("delete from runs where scope = $1", [scope])).rowCount ?? 0;
+    try {
+      await this.pool.query("delete from run_daily_counts where scope = $1", [scope]);
+    } catch (error) {
+      if (!isMissingTableError(error, "run_daily_counts")) {
+        throw error;
+      }
+    }
+    return deleted;
   }
 }
 

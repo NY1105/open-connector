@@ -3,7 +3,14 @@ import type { IConnectionStore, StoredConnection } from "../../connection-store.
 import type { ActionDefinition, ActionExecutor, ProviderDefinition, ResolvedCredential } from "../../core/types.ts";
 import type { IProviderLoader } from "../../providers/provider-loader.ts";
 import type { Logger } from "../logger.ts";
-import type { IRunLogStore, RunLog, RunLogListInput, RunLogPage } from "../storage/runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+} from "../storage/runtime-store.ts";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCatalogStore } from "../../catalog-store.ts";
@@ -11,6 +18,7 @@ import { ConnectionService } from "../../connection-service.ts";
 import { ActionPolicyService } from "../../core/action-policy.ts";
 import { ExecutionError } from "../../core/execution-error.ts";
 import { serializeRuntimeActionResult } from "../api/runtime-api.ts";
+import { aggregateRunLogsTrend } from "../storage/runtime-store.ts";
 import { ActionRunner } from "./action-runner.ts";
 
 const echoAction: ActionDefinition = {
@@ -660,6 +668,10 @@ class MemoryRunLogStore implements IRunLogStore {
 
   async list(_input?: RunLogListInput): Promise<RunLogPage> {
     return { items: this.items };
+  }
+
+  async trend(input?: RunLogTrendInput): Promise<RunLogTrend> {
+    return aggregateRunLogsTrend(this.items, input);
   }
 
   async deleteByScope(): Promise<number> {

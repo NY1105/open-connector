@@ -26,7 +26,14 @@ import type {
   IIdempotencyStore,
 } from "./storage/idempotency-store.ts";
 import type { IRuntimePolicyStore, RuntimePolicyRecord } from "./storage/runtime-policy-store.ts";
-import type { IRunLogStore, RunLog, RunLogListInput, RunLogPage } from "./storage/runtime-store.ts";
+import type {
+  IRunLogStore,
+  RunLog,
+  RunLogListInput,
+  RunLogPage,
+  RunLogTrend,
+  RunLogTrendInput,
+} from "./storage/runtime-store.ts";
 import type { IRuntimeTokenStore, RuntimeTokenRecord } from "./storage/runtime-token-service.ts";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -52,7 +59,7 @@ import { registerStaticRoutes } from "./api/static-routes.ts";
 import { ConnectServer } from "./connect-server.ts";
 import { TransitFileService } from "./files/transit-files.ts";
 import { AesGcmSecretCodec, PlainTextSecretCodec } from "./secrets/secret-codec.ts";
-import { decodeRunLogCursor, encodeRunLogCursor } from "./storage/runtime-store.ts";
+import { aggregateRunLogsTrend, decodeRunLogCursor, encodeRunLogCursor } from "./storage/runtime-store.ts";
 import { RuntimeTokenService } from "./storage/runtime-token-service.ts";
 import { SqliteRuntimeDatabase } from "./storage/sqlite/runtime-store.ts";
 
@@ -1307,8 +1314,83 @@ describe("ConnectServer", () => {
       oauthConfigs: [],
       runtimeTokens: [],
       runs: [],
+      runTrend: {
+        days: 30,
+        buckets: [],
+      },
       providerPreferences: [],
     });
+  });
+
+  it("returns 30-day multi-day runTrend in /api/bootstrap and /api/runs/trend even with >50 runs today", async () => {
+    const runs = new MemoryRunLogStore();
+    const now = new Date();
+    const utcDay = (daysAgo: number): string =>
+      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - daysAgo))
+        .toISOString()
+        .slice(0, 10);
+    const today = utcDay(0);
+    const yesterday = utcDay(1);
+    const fiveDaysAgo = utcDay(5);
+
+    await runs.add({
+      ...createRunLog("old-gmail", `${fiveDaysAgo}T10:00:00.000Z`),
+      service: "gmail",
+      actionId: "gmail.list",
+    });
+    await runs.add({
+      ...createRunLog("yest-linear-1", `${yesterday}T11:00:00.000Z`),
+      service: "linear",
+      actionId: "linear.list_issues",
+    });
+    await runs.add({
+      ...createRunLog("yest-linear-2", `${yesterday}T12:00:00.000Z`),
+      service: "linear",
+      actionId: "linear.list_issues",
+      scope: "work",
+    });
+    for (let index = 0; index < 60; index += 1) {
+      const minute = String(index).padStart(2, "0");
+      await runs.add({
+        ...createRunLog(`today-${index}`, `${today}T08:${minute}:00.000Z`),
+        service: "linear",
+        actionId: "linear.list_issues",
+      });
+    }
+
+    const app = createTestServer([apiKeyProvider], { runs }).createApp();
+
+    const bootstrapResponse = await app.request("/api/bootstrap");
+    expect(bootstrapResponse.status).toBe(200);
+    const bootstrap = (await bootstrapResponse.json()) as {
+      runs: RunLog[];
+      runTrend: RunLogTrend;
+    };
+    // /api/bootstrap still caps raw recent runs at 50 (all from today)
+    expect(bootstrap.runs).toHaveLength(50);
+    expect(bootstrap.runs.every((run) => run.startedAt.startsWith(today))).toBe(true);
+    // runTrend aggregates all 30 days including prior days beyond the 50-run cap
+    expect(bootstrap.runTrend.days).toBe(30);
+    expect(bootstrap.runTrend.endDay).toBe(today);
+    expect(bootstrap.runTrend.buckets).toEqual([
+      { day: fiveDaysAgo, service: "gmail", count: 1 },
+      { day: yesterday, service: "linear", count: 2 },
+      { day: today, service: "linear", count: 60 },
+    ]);
+
+    const scopedResponse = await app.request("/api/runs/trend?days=7&scope=work");
+    expect(scopedResponse.status).toBe(200);
+    await expect(scopedResponse.json()).resolves.toMatchObject({
+      days: 7,
+      endDay: today,
+      buckets: [{ day: yesterday, service: "linear", count: 1 }],
+    });
+
+    const badDays = await app.request("/api/runs/trend?days=0");
+    expect(badDays.status).toBe(400);
+
+    const badScope = await app.request("/api/runs/trend?scope=..");
+    expect(badScope.status).toBe(400);
   });
 
   // Runtimes that compress on egress themselves opt out via compressApiResponses
@@ -5620,8 +5702,18 @@ class MemoryRunLogStore implements IRunLogStore {
     };
   }
 
-  async deleteByScope(): Promise<number> {
-    return 0;
+  async trend(input?: RunLogTrendInput): Promise<RunLogTrend> {
+    return aggregateRunLogsTrend(this.runs, input);
+  }
+
+  async deleteByScope(scope: string): Promise<number> {
+    const before = this.runs.length;
+    for (let index = this.runs.length - 1; index >= 0; index -= 1) {
+      if (this.runs[index]?.scope === scope) {
+        this.runs.splice(index, 1);
+      }
+    }
+    return before - this.runs.length;
   }
 }
 
