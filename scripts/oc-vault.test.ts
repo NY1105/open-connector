@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildSecretVariants,
@@ -9,6 +9,8 @@ import {
   normalizeVaultOrigin,
   OcVaultError,
   parseOcVaultArgs,
+  readSecretFromStdin,
+  resolveOcVaultAdminConfig,
   resolveOcVaultConfig,
   SecretRedactor,
 } from "./oc-vault-core.ts";
@@ -464,5 +466,190 @@ describe("executeOcVaultCli end-to-end", () => {
     expect(multiOut.read().trim()).toBe(
       "dev=[REDACTED:apps/eatwhat/dev/DATABASE_URL] prod=[REDACTED:apps/eatwhat/prod/DATABASE_URL]",
     );
+  });
+});
+
+describe("oc-vault put", () => {
+  const SECRET = "dummy-test-secret-Qx7mZ";
+  const HINT = SECRET.slice(-4);
+  const env = { OC_VAULT_ADMIN_TOKEN: "admin_test_token", OC_VAULT_ORIGIN: "https://vault.test" };
+
+  function mockApi(existing: Array<{ name: string; folder: string }>) {
+    const calls: Array<{ method: string; url: string; body?: string; auth?: string }> = [];
+    const fetcher = async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      calls.push({
+        method,
+        url: String(url),
+        body: typeof init?.body === "string" ? init.body : undefined,
+        auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
+      });
+      if (method === "GET") {
+        return Response.json({ items: existing.map((item) => ({ ...item, scope: "personal", hint: "••••1111" })) });
+      }
+      // The real server echoes a hint (last 4 chars of the value): the CLI must never print it.
+      return Response.json({ item: { name: "K", scope: "personal", folder: "f", hint: `••••${HINT}` } });
+    };
+    return { calls, fetcher };
+  }
+
+  async function runPut(argv: string[], stdinText: string, existing: Array<{ name: string; folder: string }> = []) {
+    const stdout = captureStream();
+    const stderr = captureStream();
+    const api = mockApi(existing);
+    const code = await executeOcVaultCli(["put", ...argv], {
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      env,
+      homeDir: createTempDir(),
+      fetcher: api.fetcher,
+      stdin: Readable.from([stdinText]),
+    });
+    return { code, out: stdout.read(), err: stderr.read(), calls: api.calls };
+  }
+
+  it("parses both target forms, including nested folders", () => {
+    expect(
+      parseOcVaultArgs(["put", "work/apps/talent-summoner/prod/STRIPE_KEY", "--description", "d", "--if-absent"]),
+    ).toEqual({
+      kind: "put",
+      scope: "work",
+      folder: "apps/talent-summoner/prod",
+      name: "STRIPE_KEY",
+      description: "d",
+      ifAbsent: true,
+      origin: undefined,
+    });
+    expect(parseOcVaultArgs(["put", "--scope", "personal", "--folder", "/board/hosts/x/", "BOARD_KEY"])).toMatchObject({
+      scope: "personal",
+      folder: "board/hosts/x",
+      name: "BOARD_KEY",
+    });
+  });
+
+  it("refuses --value, -v, KEY=value and extra positionals with a stdin-only message", () => {
+    for (const argv of [
+      ["put", "personal/f/K", "--value", SECRET],
+      ["put", "personal/f/K", `--value=${SECRET}`],
+      ["put", "personal/f/K", "-v", SECRET],
+      ["put", `personal/f/K=${SECRET}`],
+      ["put", "personal/f/K", SECRET],
+    ]) {
+      let message = "";
+      try {
+        parseOcVaultArgs(argv);
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toMatch(/stdin only/);
+      expect(message).not.toContain(SECRET);
+    }
+  });
+
+  it("reads stdin, strips exactly one trailing newline, and rejects empty values", async () => {
+    const sink = captureStream().stream;
+    expect(await readSecretFromStdin(Readable.from([`${SECRET}\n`]) as never, sink)).toBe(SECRET);
+    expect(await readSecretFromStdin(Readable.from([`${SECRET}\r\n`]) as never, sink)).toBe(SECRET);
+    expect(await readSecretFromStdin(Readable.from([`${SECRET}\n\n`]) as never, sink)).toBe(`${SECRET}\n`);
+    await expect(readSecretFromStdin(Readable.from(["\n"]) as never, sink)).rejects.toThrow(/Empty/);
+    await expect(readSecretFromStdin(Readable.from(["   \n"]) as never, sink)).rejects.toThrow(/Empty/);
+  });
+
+  it("prompts without echo on a TTY", async () => {
+    const tty = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => tty }) as unknown as PassThrough & {
+      isTTY: boolean;
+    };
+    const prompt = captureStream();
+    const pending = readSecretFromStdin(tty as never, prompt.stream);
+    tty.write(`${SECRET}x\u007f\r`);
+    expect(await pending).toBe(SECRET);
+    expect(prompt.read()).not.toContain(SECRET);
+  });
+
+  it("creates a new key, sends the admin bearer + body, and leaks neither value nor hint", async () => {
+    const result = await runPut(["personal/board/hosts/h/BOARD_KEY", "--description", "board key"], `${SECRET}\n`);
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("created: personal/board/hosts/h/BOARD_KEY\n");
+    const put = result.calls.find((call) => call.method === "PUT");
+    expect(put?.url).toBe("https://vault.test/api/vault/keys");
+    expect(put?.auth).toBe("Bearer admin_test_token");
+    expect(JSON.parse(put?.body ?? "{}")).toEqual({
+      scope: "personal",
+      folder: "board/hosts/h",
+      name: "BOARD_KEY",
+      value: SECRET,
+      description: "board key",
+    });
+    for (const text of [result.out, result.err]) {
+      expect(text).not.toContain(SECRET);
+      expect(text).not.toContain(HINT);
+    }
+  });
+
+  it("prints updated for an existing key; --if-absent skips the PUT and exits 3", async () => {
+    const existing = [{ name: "BOARD_KEY", folder: "board/hosts/h" }];
+    const updated = await runPut(["personal/board/hosts/h/BOARD_KEY"], SECRET, existing);
+    expect(updated.code).toBe(0);
+    expect(updated.out).toBe("updated: personal/board/hosts/h/BOARD_KEY\n");
+
+    const skipped = await runPut(["personal/board/hosts/h/BOARD_KEY", "--if-absent"], SECRET, existing);
+    expect(skipped.code).toBe(3);
+    expect(skipped.out).toBe("exists (skipped): personal/board/hosts/h/BOARD_KEY\n");
+    expect(skipped.calls.some((call) => call.method === "PUT")).toBe(false);
+
+    // Same name in another folder is not "existing".
+    const other = await runPut(["personal/other/BOARD_KEY", "--if-absent"], SECRET, existing);
+    expect(other.out).toBe("created: personal/other/BOARD_KEY\n");
+  });
+
+  it("makes no network call for an empty value and leaks nothing on API errors", async () => {
+    const empty = await runPut(["personal/f/K"], "\n");
+    expect(empty.code).toBe(2);
+    expect(empty.calls).toHaveLength(0);
+
+    const stderr = captureStream();
+    const code = await executeOcVaultCli(["put", "personal/f/K"], {
+      stdout: captureStream().stream,
+      stderr: stderr.stream,
+      env,
+      homeDir: createTempDir(),
+      fetcher: async () =>
+        Response.json({ error: { code: "unauthorized", message: "Admin token rejected." } }, { status: 401 }),
+      stdin: Readable.from([SECRET]),
+    });
+    expect(code).toBe(1);
+    expect(stderr.read()).toContain("unauthorized");
+    expect(stderr.read()).not.toContain(SECRET);
+  });
+
+  it("fails clearly without an admin token and rejects a non-0600 vault.json; never reads ~/.claude.json", () => {
+    const home = createTempDir();
+    // A runtime token and a ~/.claude.json open-connector entry must NOT be used as admin auth.
+    writeFileSync(
+      join(home, ".claude.json"),
+      JSON.stringify({ mcpServers: { "open-connector": { headers: { Authorization: "Bearer claude_json_token" } } } }),
+    );
+    expect(() => resolveOcVaultAdminConfig({ env: { OC_VAULT_TOKEN: "oct_runtime" }, homeDir: home })).toThrow(
+      /OC_VAULT_ADMIN_TOKEN.*adminToken/,
+    );
+
+    const cfgPath = join(home, "vault.json");
+    writeFileSync(cfgPath, JSON.stringify({ adminToken: "file_admin_token" }), { mode: 0o644 });
+    chmodSync(cfgPath, 0o644);
+    expect(() =>
+      resolveOcVaultAdminConfig({ env: {}, homeDir: home, configPath: cfgPath, platform: "darwin" }),
+    ).toThrow(/0600/);
+    chmodSync(cfgPath, 0o600);
+    expect(resolveOcVaultAdminConfig({ env: {}, homeDir: home, configPath: cfgPath, platform: "darwin" }).token).toBe(
+      "file_admin_token",
+    );
+    expect(
+      resolveOcVaultAdminConfig({
+        env: { OC_VAULT_ADMIN_TOKEN: "env_wins" },
+        homeDir: home,
+        configPath: cfgPath,
+        platform: "darwin",
+      }).token,
+    ).toBe("env_wins");
   });
 });
