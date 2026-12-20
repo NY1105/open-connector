@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+export type OcVaultStdin = NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown };
+
 export type OcVaultScope = "personal" | "work";
 
 export const DEFAULT_OC_VAULT_ORIGIN = "https://open-connector.nicholasyan.site";
@@ -46,6 +48,15 @@ export type ParsedOcVaultCommand =
       folder?: string;
       bindings: VaultEnvBinding[];
       command: string[];
+      origin?: string;
+    }
+  | {
+      kind: "put";
+      scope: OcVaultScope;
+      folder: string;
+      name: string;
+      description?: string;
+      ifAbsent: boolean;
       origin?: string;
     };
 
@@ -116,9 +127,12 @@ export function parseOcVaultArgs(argv: readonly string[]): ParsedOcVaultCommand 
   if (subcommand === "run") {
     return parseRunArgs(argv.slice(1));
   }
+  if (subcommand === "put") {
+    return parsePutArgs(argv.slice(1));
+  }
 
   throw new OcVaultError(
-    `Unknown command '${subcommand}'. Expected 'list' or 'run'. Run 'oc-vault --help' for usage.`,
+    `Unknown command '${subcommand}'. Expected 'list', 'run' or 'put'. Run 'oc-vault --help' for usage.`,
     2,
   );
 }
@@ -269,6 +283,107 @@ function parseRunArgs(args: readonly string[]): ParsedOcVaultCommand {
     folder !== undefined && binding.folder === undefined ? { ...binding, folder } : binding,
   );
   return { kind: "run", scope, folder, bindings: resolvedBindings, command, origin };
+}
+
+const putStdinOnlyMessage =
+  "Secret values are read from stdin only (never from arguments, which leak into shell history and process lists). Pipe it in: pbpaste | oc-vault put <scope>/<folder>/<KEY>";
+
+function parsePutArgs(args: readonly string[]): ParsedOcVaultCommand {
+  let scope: OcVaultScope | undefined;
+  let folder: string | undefined;
+  let origin: string | undefined;
+  let description: string | undefined;
+  let ifAbsent = false;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      return { kind: "help" };
+    }
+    if (arg === "--value" || arg.startsWith("--value=") || arg === "-v") {
+      throw new OcVaultError(putStdinOnlyMessage, 2);
+    }
+    if (arg === "--if-absent") {
+      ifAbsent = true;
+      continue;
+    }
+    if (arg === "--scope" || arg.startsWith("--scope=")) {
+      const value = arg === "--scope" ? args[++i] : arg.slice("--scope=".length);
+      if (!isOcVaultScope(value)) {
+        throw new OcVaultError("--scope must be 'personal' or 'work'.", 2);
+      }
+      scope = value;
+      continue;
+    }
+    if (arg === "--folder" || arg.startsWith("--folder=")) {
+      const value = arg === "--folder" ? args[++i] : arg.slice("--folder=".length);
+      if (value === undefined) {
+        throw new OcVaultError("--folder requires a folder path value.", 2);
+      }
+      folder = normalizeFolderPath(value);
+      continue;
+    }
+    if (arg === "--description" || arg.startsWith("--description=")) {
+      const value = arg === "--description" ? args[++i] : arg.slice("--description=".length);
+      if (value === undefined) {
+        throw new OcVaultError("--description requires a text value.", 2);
+      }
+      description = value;
+      continue;
+    }
+    if (arg === "--origin" || arg.startsWith("--origin=")) {
+      const value = arg === "--origin" ? args[++i] : arg.slice("--origin=".length);
+      if (!value) {
+        throw new OcVaultError("--origin requires a URL value.", 2);
+      }
+      origin = value;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new OcVaultError(`Unknown option '${arg}' for 'oc-vault put'.`, 2);
+    }
+    positionals.push(arg);
+  }
+
+  // One positional only: <scope>/<folder>/<KEY> or (with --scope/--folder) <KEY>. Anything more could be a pasted value.
+  if (positionals.length > 1) {
+    throw new OcVaultError(putStdinOnlyMessage, 2);
+  }
+  const target = positionals[0];
+  if (!target) {
+    throw new OcVaultError("'oc-vault put' requires <scope>/<folder>/<KEY> (or --scope s --folder f KEY).", 2);
+  }
+  if (target.includes("=")) {
+    throw new OcVaultError(putStdinOnlyMessage, 2);
+  }
+
+  let name: string;
+  if (scope) {
+    // Flag form: positional is the bare KEY.
+    name = target;
+    if (name.includes("/")) {
+      throw new OcVaultError("With --scope, pass a bare KEY and use --folder for the folder.", 2);
+    }
+  } else {
+    const parts = normalizeFolderPath(target).split("/");
+    const head = parts[0];
+    if (parts.length < 2 || !isOcVaultScope(head)) {
+      throw new OcVaultError(
+        "Expected <personal|work>/<folder>/<KEY>, e.g. personal/board/hosts/mba-datax/BOARD_OWNER_KEY.",
+        2,
+      );
+    }
+    scope = head;
+    name = parts[parts.length - 1];
+    if (folder === undefined) {
+      folder = parts.slice(1, -1).join("/");
+    }
+  }
+  if (!name) {
+    throw new OcVaultError("Missing KEY name.", 2);
+  }
+  return { kind: "put", scope, folder: folder ?? "", name, description, ifAbsent, origin };
 }
 
 function parseEnvBinding(raw: string): VaultEnvBinding {
@@ -817,6 +932,188 @@ async function callVaultAction(
   return data as Record<string, unknown>;
 }
 
+/**
+ * Resolve origin + admin bearer token for `oc-vault put` (admin route `PUT /api/vault/keys`).
+ * Order: env `OC_VAULT_ADMIN_TOKEN`, then `adminToken` in the owner-only vault.json. Never reads `~/.claude.json`.
+ */
+export function resolveOcVaultAdminConfig(options: ResolveOcVaultConfigOptions = {}): OcVaultClientConfig {
+  const env = options.env ?? process.env;
+  const home = options.homeDir ?? homedir();
+  const platform = options.platform ?? process.platform;
+  const configPath = options.configPath ?? env.OC_VAULT_CONFIG ?? join(home, DEFAULT_OC_VAULT_CONFIG_REL);
+
+  let fileOrigin: string | undefined;
+  let fileToken: string | undefined;
+  if (existsSync(configPath)) {
+    assertOwnerOnlyFile(configPath, platform);
+    const parsed = readJsonConfigFile(configPath);
+    if (typeof parsed.origin === "string" && parsed.origin.trim()) {
+      fileOrigin = parsed.origin.trim();
+    }
+    if (typeof parsed.adminToken === "string" && parsed.adminToken.trim()) {
+      fileToken = parsed.adminToken.trim();
+    }
+  }
+
+  const envToken = env.OC_VAULT_ADMIN_TOKEN?.trim();
+  const token = envToken || fileToken;
+  if (!token) {
+    throw new OcVaultError(
+      `No Open Connector vault admin token configured. Set OC_VAULT_ADMIN_TOKEN or add "adminToken" to ${configPath} (chmod 600).`,
+    );
+  }
+  const rawOrigin =
+    options.originOverride ?? env.OC_VAULT_ORIGIN ?? env.OOMOL_CONNECT_ORIGIN ?? fileOrigin ?? DEFAULT_OC_VAULT_ORIGIN;
+  return {
+    origin: normalizeVaultOrigin(rawOrigin),
+    token,
+    tokenSource: envToken ? "env:OC_VAULT_ADMIN_TOKEN" : `${configPath} (adminToken)`,
+  };
+}
+
+/**
+ * Read one secret from stdin: a pipe/file is read whole; a TTY gets a no-echo prompt on `promptOut`.
+ * Strips at most one trailing newline and rejects empty/whitespace-only values.
+ */
+export async function readSecretFromStdin(stdin: OcVaultStdin, promptOut: NodeJS.WritableStream): Promise<string> {
+  let raw: string;
+  if (stdin.isTTY && typeof stdin.setRawMode === "function") {
+    promptOut.write("Secret value (input hidden): ");
+    raw = await readHiddenLine(stdin);
+    promptOut.write("\n");
+  } else {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stdin) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+    }
+    raw = Buffer.concat(chunks).toString("utf8");
+  }
+  const value = raw.replace(/\r?\n$/, "");
+  if (!value.trim()) {
+    throw new OcVaultError("Empty secret value: nothing was read from stdin.", 2);
+  }
+  return value;
+}
+
+function readHiddenLine(stdin: OcVaultStdin): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const done = (): void => {
+      stdin.removeListener("data", onData);
+      stdin.setRawMode?.(false);
+      (stdin as { pause?: () => void }).pause?.();
+    };
+    const onData = (chunk: Buffer | string): void => {
+      for (const ch of chunk.toString("utf8")) {
+        if (ch === "\r" || ch === "\n") {
+          done();
+          resolve(buf);
+          return;
+        }
+        if (ch === "\u0003") {
+          done();
+          reject(new OcVaultError("Aborted.", 130));
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          buf = buf.slice(0, -1);
+        } else {
+          buf += ch;
+        }
+      }
+    };
+    stdin.setRawMode?.(true);
+    stdin.on("data", onData);
+    (stdin as { resume?: () => void }).resume?.();
+  });
+}
+
+/** Admin API call (`/api/vault/keys`). Error text is never built from the request body. */
+async function callAdminVaultApi(
+  config: OcVaultClientConfig,
+  method: "GET" | "PUT",
+  path: string,
+  body: Record<string, unknown> | undefined,
+  fetcher: OcVaultFetch = fetch,
+): Promise<Record<string, unknown>> {
+  let response: Response;
+  try {
+    response = await fetcher(`${config.origin}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        Accept: "application/json",
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (error) {
+    throw new OcVaultError(
+      `Failed to connect to ${config.origin}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(await response.text());
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    payload = {};
+  }
+  if (!response.ok) {
+    const err =
+      payload.error && typeof payload.error === "object" ? (payload.error as Record<string, unknown>) : undefined;
+    const code = typeof err?.code === "string" ? err.code : `http_${response.status}`;
+    const message = typeof err?.message === "string" ? err.message : `Request failed with HTTP ${response.status}.`;
+    throw new OcVaultError(
+      `Vault API error (${response.status} ${code}): ${message} (token source: ${config.tokenSource})`,
+    );
+  }
+  return payload;
+}
+
+/** Create or update one vault secret through the admin route. Returns only `created` or `updated` (never value or hint). */
+export async function putVaultSecret(
+  config: OcVaultClientConfig,
+  target: { scope: OcVaultScope; folder: string; name: string; description?: string; ifAbsent: boolean },
+  value: string,
+  fetcher?: OcVaultFetch,
+): Promise<"created" | "updated" | "skipped"> {
+  const listed = await callAdminVaultApi(
+    config,
+    "GET",
+    `/api/vault/keys?scope=${encodeURIComponent(target.scope)}`,
+    undefined,
+    fetcher,
+  );
+  const items = Array.isArray(listed.items) ? listed.items : [];
+  const exists = items.some((raw) => {
+    const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return (
+      item.name === target.name &&
+      normalizeFolderPath(typeof item.folder === "string" ? item.folder : "") === target.folder
+    );
+  });
+  if (exists && target.ifAbsent) {
+    return "skipped";
+  }
+  await callAdminVaultApi(
+    config,
+    "PUT",
+    "/api/vault/keys",
+    {
+      scope: target.scope,
+      folder: target.folder,
+      name: target.name,
+      value,
+      ...(target.description !== undefined ? { description: target.description } : {}),
+    },
+    fetcher,
+  );
+  return exists ? "updated" : "created";
+}
+
 /** Format `vault.list_keys` metadata as an aligned plain-text table (never contains values). */
 export function formatVaultListTable(items: readonly VaultKeyListItem[]): string {
   if (items.length === 0) {
@@ -938,6 +1235,13 @@ export function getOcVaultHelpText(): string {
     "Usage:",
     "  oc-vault list [--scope personal|work] [--folder <path>] [--json] [--origin <url>]",
     "  oc-vault run --scope <personal|work> [--folder <path>] --env VAR[=key_name] [--env ...] -- <command...>",
+    '  oc-vault put <scope>/<folder>/<KEY> [--description "..."] [--if-absent]   (value from stdin only)',
+    '  oc-vault put --scope <scope> --folder <folder> <KEY> [--description "..."] [--if-absent]',
+    "",
+    "Write a key (admin token required; the value is NEVER an argument):",
+    '  pbpaste | oc-vault put personal/board/hosts/mba-datax/BOARD_OWNER_KEY --description "board owner key"',
+    "  Prints only 'created: <path>' / 'updated: <path>'; --if-absent exits 3 with 'exists (skipped): <path>'.",
+    '  Admin auth: env OC_VAULT_ADMIN_TOKEN, then "adminToken" in vault.json (chmod 600).',
     "",
     "Multi-env & multi-host examples:",
     "  oc-vault run --scope personal --folder apps/eatwhat/prod --env DATABASE_URL -- node migrate.mjs",
@@ -966,6 +1270,7 @@ export async function executeOcVaultCli(
     env?: NodeJS.ProcessEnv;
     homeDir?: string;
     fetcher?: OcVaultFetch;
+    stdin?: OcVaultStdin;
   } = {},
 ): Promise<number> {
   const out = io.stdout ?? process.stdout;
@@ -995,6 +1300,24 @@ export async function executeOcVaultCli(
       } else {
         out.write(`${formatVaultListTable(result.items)}\n`);
       }
+      return 0;
+    }
+
+    if (parsed.kind === "put") {
+      // Resolve auth first so a missing token fails before anyone types a secret.
+      const adminConfig = resolveOcVaultAdminConfig({
+        originOverride: parsed.origin,
+        env: io.env,
+        homeDir: io.homeDir,
+      });
+      const value = await readSecretFromStdin(io.stdin ?? process.stdin, err);
+      const label = `${parsed.scope}/${parsed.folder ? `${parsed.folder}/` : ""}${parsed.name}`;
+      const outcome = await putVaultSecret(adminConfig, parsed, value, io.fetcher);
+      if (outcome === "skipped") {
+        out.write(`exists (skipped): ${label}\n`);
+        return 3;
+      }
+      out.write(`${outcome}: ${label}\n`);
       return 0;
     }
 
