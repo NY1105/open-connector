@@ -13,6 +13,9 @@ export interface CloudflareEnv {
   OOMOL_CONNECT_MCP_OUTPUT_MODE?: string;
   OOMOL_CONNECT_ENCRYPTION_KEY?: string;
   OOMOL_CONNECT_VAULT_MASTER_KEY?: string;
+  /** Optional webhook that receives daily Vault expiry reminders; `_TOKEN` is sent as a Bearer header. */
+  VAULT_REMINDER_WEBHOOK_URL?: string;
+  VAULT_REMINDER_WEBHOOK_TOKEN?: string;
   OOMOL_CONNECT_ALLOWED_ACTIONS?: string;
   OOMOL_CONNECT_BLOCKED_ACTIONS?: string;
   OOMOL_CONNECT_ALLOWED_PROXIES?: string;

@@ -1,5 +1,6 @@
 import type { CatalogStore } from "../catalog-store.ts";
 import type { CustomProvider } from "../provider.ts";
+import type { VaultReminderWebhook } from "../vault/vault-service.ts";
 import type { AssetsBinding, KVNamespaceBinding, R2BucketBinding } from "./cloudflare/cloudflare-bindings.ts";
 import type { CloudflareEnv } from "./cloudflare/cloudflare-env.ts";
 import type { McpOAuthHandler } from "./cloudflare/mcp-oauth.ts";
@@ -16,7 +17,7 @@ import { ProviderLoader } from "../providers/provider-loader.ts";
 import { excludedServices, executorModules } from "../providers/registry.cloudflare.generated.ts";
 import { SaasCleanupService } from "../saas/saas-cleanup-service.ts";
 import { VaultCrypto } from "../vault/vault-crypto.ts";
-import { resolveVaultMasterKey } from "../vault/vault-service.ts";
+import { resolveVaultMasterKey, VaultService } from "../vault/vault-service.ts";
 import { isConsoleShellPath } from "./api/console-paths.ts";
 import { DEFAULT_OAUTH_CLOSE_DELAY_SECONDS, parseOAuthResultOrigins } from "./api/oauth-completion-page.ts";
 import { loadCatalogFromAssets } from "./cloudflare/catalog-assets.ts";
@@ -139,6 +140,7 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
       secretCodec,
       vaultCrypto,
       vaultKeySource,
+      vaultReminderWebhook: readVaultReminderWebhook(env),
       adminToken: env.OOMOL_CONNECT_ADMIN_TOKEN,
       runtimeToken: env.OOMOL_CONNECT_RUNTIME_TOKEN,
       eventVerifyToken: env.OOMOL_CONNECT_EVENT_VERIFY_TOKEN,
@@ -211,7 +213,27 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
         );
         await triggerMaintenance.run();
       };
-      ctx.waitUntil(Promise.all([cleanup.run(), triggerCleanup()]).then(() => undefined));
+      const vaultExpiryCheck = async () => {
+        try {
+          const vault = new VaultService({
+            store: database.vaultStore,
+            reminderWebhook: readVaultReminderWebhook(env),
+          });
+          const result = await vault.runDailyExpiryCheck();
+          if (result) {
+            workerLogger.info(
+              { date: result.date, count: result.items.length, webhook: result.webhook, status: result.status },
+              "vault expiry check",
+            );
+          }
+        } catch (error) {
+          workerLogger.error(
+            { error: error instanceof Error ? error.message : String(error) },
+            "vault expiry check failed",
+          );
+        }
+      };
+      ctx.waitUntil(Promise.all([cleanup.run(), triggerCleanup(), vaultExpiryCheck()]).then(() => undefined));
     },
     async fetch(request: Request, env: CloudflareEnv, ctx: CloudflareExecutionContext): Promise<Response> {
       if (env.OAUTH_KV) {
@@ -254,6 +276,10 @@ function writeWorkerLog(level: "error" | "info" | "warn"): (fields: unknown, mes
   };
 }
 
+function readVaultReminderWebhook(env: CloudflareEnv): VaultReminderWebhook {
+  return { url: env.VAULT_REMINDER_WEBHOOK_URL, token: env.VAULT_REMINDER_WEBHOOK_TOKEN };
+}
+
 function createSecretCodec(encryptionKey: string | undefined): Promise<ISecretCodec> {
   return secretCodecCache.get(encryptionKey ?? "", () => createWorkerSecretCodec(encryptionKey));
 }
@@ -275,6 +301,8 @@ function createCacheKey(env: CloudflareEnv, publicOrigin: string): string {
     requireRuntimeAuth: Boolean(env.OAUTH_KV),
     encryptionKey: env.OOMOL_CONNECT_ENCRYPTION_KEY ?? "",
     vaultMasterKey: env.OOMOL_CONNECT_VAULT_MASTER_KEY ?? "",
+    vaultReminderWebhookUrl: env.VAULT_REMINDER_WEBHOOK_URL ?? "",
+    vaultReminderWebhookToken: env.VAULT_REMINDER_WEBHOOK_TOKEN ?? "",
     allowedActions: env.OOMOL_CONNECT_ALLOWED_ACTIONS ?? "",
     blockedActions: env.OOMOL_CONNECT_BLOCKED_ACTIONS ?? "",
     allowedProxies: env.OOMOL_CONNECT_ALLOWED_PROXIES ?? "",

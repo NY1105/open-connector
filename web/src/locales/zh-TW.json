@@ -1075,7 +1075,10 @@
       "config": "組態",
       "optionalForServiceToken": "使用服務權杖時選填",
       "baseUrl": "服務端點",
-      "baseUrlOptional": "自訂 HTTPS 網址（選填）"
+      "baseUrlOptional": "自訂 HTTPS 網址（選填）",
+      "expires": "到期日（選填）",
+      "keyProvider": "簽發方（選填）",
+      "rotationUrl": "輪換連結（選填）"
     },
     "copy": "複製",
     "copied": "已複製",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "上次使用：{{date}}",
     "biometricNeverUsed": "從未使用",
     "biometricUnsupported": "目前瀏覽器或非 HTTPS 來源不支援 Touch ID / Face ID WebAuthn 通行金鑰。",
-    "biometricRemoveAria": "移除生物辨識裝置 {{label}}"
+    "biometricRemoveAria": "移除生物辨識裝置 {{label}}",
+    "sortByExpiry": "按到期日排序",
+    "expiry": {
+      "expired": "已過期",
+      "daysLeft": "尚餘 {{count}} 日",
+      "expiresOn": "{{date}} 到期"
+    }
   }
 }

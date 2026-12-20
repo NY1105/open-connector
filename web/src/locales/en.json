@@ -1075,7 +1075,10 @@
       "config": "Config",
       "optionalForServiceToken": "Optional with service token",
       "baseUrl": "Endpoint",
-      "baseUrlOptional": "Custom HTTPS base URL (optional)"
+      "baseUrlOptional": "Custom HTTPS base URL (optional)",
+      "expires": "Expires (optional)",
+      "keyProvider": "Issuer (optional)",
+      "rotationUrl": "Rotation URL (optional)"
     },
     "copy": "Copy",
     "copied": "Copied",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "Last used {{date}}",
     "biometricNeverUsed": "Never used",
     "biometricUnsupported": "This browser or non-HTTPS origin does not support Touch ID / Face ID WebAuthn passkeys.",
-    "biometricRemoveAria": "Remove biometric device {{label}}"
+    "biometricRemoveAria": "Remove biometric device {{label}}",
+    "sortByExpiry": "Sort by expiry",
+    "expiry": {
+      "expired": "Expired",
+      "daysLeft": "{{count}}d left",
+      "expiresOn": "Expires {{date}}"
+    }
   }
 }

@@ -1,6 +1,7 @@
 import type {
   StoredVaultSecretRecord,
   StoredVaultUpstreamRecord,
+  VaultReminderTier,
   VaultScope,
   VaultUpstreamProviderKind,
 } from "../../vault/vault-types.ts";
@@ -9,6 +10,9 @@ import type { RequestTransaction } from "./connection-request-store.ts";
 import type { RuntimeRow } from "./runtime-sql.ts";
 
 import { readInteger, readString } from "./runtime-sql.ts";
+
+const secretColumns =
+  "scope, name, folder, ciphertext, hint, description, created_at, updated_at, expires_at, provider, rotation_url, last_rotated_at, reminded_tier";
 
 export interface VaultMoveUpdate {
   folder: string;
@@ -23,6 +27,20 @@ export type VaultMoveResult =
   | { status: "not_found" }
   | { status: "conflict" };
 
+export interface VaultSecretMetaUpdate {
+  expiresAt?: string;
+  keyProvider?: string;
+  rotationUrl?: string;
+  remindedTier?: VaultReminderTier;
+}
+
+export interface VaultReminderMark {
+  scope: VaultScope;
+  folder: string;
+  name: string;
+  tier: VaultReminderTier;
+}
+
 export interface IVaultStore {
   listSecrets(scope?: VaultScope): Promise<StoredVaultSecretRecord[]>;
   getSecret(scope: VaultScope, name: string, folder?: string): Promise<StoredVaultSecretRecord | undefined>;
@@ -30,6 +48,15 @@ export interface IVaultStore {
   upsertSecret(record: StoredVaultSecretRecord): Promise<void>;
   moveSecret(scope: VaultScope, fromFolder: string, name: string, update: VaultMoveUpdate): Promise<VaultMoveResult>;
   deleteSecret(scope: VaultScope, name: string, folder?: string): Promise<boolean>;
+  updateSecretMeta(
+    scope: VaultScope,
+    folder: string,
+    name: string,
+    meta: VaultSecretMetaUpdate,
+  ): Promise<StoredVaultSecretRecord | undefined>;
+  markReminded(marks: readonly VaultReminderMark[]): Promise<void>;
+  getCronState(key: string): Promise<string | undefined>;
+  setCronState(key: string, value: string, updatedAt: string): Promise<void>;
   listUpstreamConfigs(): Promise<StoredVaultUpstreamRecord[]>;
   getUpstreamConfig(scope: VaultScope): Promise<StoredVaultUpstreamRecord | undefined>;
   upsertUpstreamConfig(record: StoredVaultUpstreamRecord): Promise<void>;
@@ -60,7 +87,7 @@ export class SqlVaultStore implements IVaultStore {
       scope
         ? {
             sql: `
-              select scope, name, folder, ciphertext, hint, description, created_at, updated_at
+              select ${secretColumns}
               from vault_secrets
               where scope = ?
               order by folder asc, name asc
@@ -69,7 +96,7 @@ export class SqlVaultStore implements IVaultStore {
           }
         : {
             sql: `
-              select scope, name, folder, ciphertext, hint, description, created_at, updated_at
+              select ${secretColumns}
               from vault_secrets
               order by scope asc, folder asc, name asc
             `,
@@ -83,7 +110,7 @@ export class SqlVaultStore implements IVaultStore {
     const [rows] = await this.transaction([
       {
         sql: `
-          select scope, name, folder, ciphertext, hint, description, created_at, updated_at
+          select ${secretColumns}
           from vault_secrets
           where scope = ? and folder = ? and name = ?
         `,
@@ -98,7 +125,7 @@ export class SqlVaultStore implements IVaultStore {
     const [rows] = await this.transaction([
       {
         sql: `
-          select scope, name, folder, ciphertext, hint, description, created_at, updated_at
+          select ${secretColumns}
           from vault_secrets
           where scope = ? and name = ?
           order by folder asc
@@ -113,13 +140,21 @@ export class SqlVaultStore implements IVaultStore {
     await this.transaction([
       {
         sql: `
-          insert into vault_secrets (scope, folder, name, ciphertext, hint, description, created_at, updated_at)
-          values (?, ?, ?, ?, ?, ?, ?, ?)
+          insert into vault_secrets (
+            scope, folder, name, ciphertext, hint, description, created_at, updated_at,
+            expires_at, provider, rotation_url, last_rotated_at, reminded_tier
+          )
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(scope, folder, name) do update set
             ciphertext = excluded.ciphertext,
             hint = excluded.hint,
             description = excluded.description,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            expires_at = excluded.expires_at,
+            provider = excluded.provider,
+            rotation_url = excluded.rotation_url,
+            last_rotated_at = excluded.last_rotated_at,
+            reminded_tier = excluded.reminded_tier
         `,
         values: [
           record.scope,
@@ -130,6 +165,11 @@ export class SqlVaultStore implements IVaultStore {
           record.description ?? null,
           record.createdAt,
           record.updatedAt,
+          record.expiresAt ?? null,
+          record.keyProvider ?? null,
+          record.rotationUrl ?? null,
+          record.lastRotatedAt ?? null,
+          record.remindedTier ?? null,
         ],
       },
     ]);
@@ -156,7 +196,7 @@ export class SqlVaultStore implements IVaultStore {
                 update vault_secrets
                 set folder = ?, ciphertext = ?, description = ?, updated_at = ?
                 where scope = ? and folder = ? and name = ?
-                returning scope, name, folder, ciphertext, hint, description, created_at, updated_at
+                returning ${secretColumns}
               `,
               values: [
                 update.folder,
@@ -173,7 +213,7 @@ export class SqlVaultStore implements IVaultStore {
                 update vault_secrets
                 set folder = ?, ciphertext = ?, updated_at = ?
                 where scope = ? and folder = ? and name = ?
-                returning scope, name, folder, ciphertext, hint, description, created_at, updated_at
+                returning ${secretColumns}
               `,
               values: [update.folder, update.ciphertext, update.updatedAt, scope, fromFolder, name],
             },
@@ -196,6 +236,66 @@ export class SqlVaultStore implements IVaultStore {
       },
     ]);
     return (rows?.length ?? 0) > 0;
+  }
+
+  async updateSecretMeta(
+    scope: VaultScope,
+    folder: string,
+    name: string,
+    meta: VaultSecretMetaUpdate,
+  ): Promise<StoredVaultSecretRecord | undefined> {
+    const [rows] = await this.transaction([
+      {
+        sql: `
+          update vault_secrets
+          set expires_at = ?, provider = ?, rotation_url = ?, reminded_tier = ?
+          where scope = ? and folder = ? and name = ?
+          returning ${secretColumns}
+        `,
+        values: [
+          meta.expiresAt ?? null,
+          meta.keyProvider ?? null,
+          meta.rotationUrl ?? null,
+          meta.remindedTier ?? null,
+          scope,
+          folder,
+          name,
+        ],
+      },
+    ]);
+    const row = rows?.[0];
+    return row ? readSecretRow(row) : undefined;
+  }
+
+  async markReminded(marks: readonly VaultReminderMark[]): Promise<void> {
+    if (marks.length === 0) {
+      return;
+    }
+    await this.transaction(
+      marks.map((mark) => ({
+        sql: "update vault_secrets set reminded_tier = ? where scope = ? and folder = ? and name = ?",
+        values: [mark.tier, mark.scope, mark.folder, mark.name],
+      })),
+    );
+  }
+
+  async getCronState(key: string): Promise<string | undefined> {
+    const [rows] = await this.transaction([{ sql: "select value from vault_cron_state where key = ?", values: [key] }]);
+    const row = rows?.[0];
+    return row ? readString(row, "value") : undefined;
+  }
+
+  async setCronState(key: string, value: string, updatedAt: string): Promise<void> {
+    await this.transaction([
+      {
+        sql: `
+          insert into vault_cron_state (key, value, updated_at)
+          values (?, ?, ?)
+          on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at
+        `,
+        values: [key, value, updatedAt],
+      },
+    ]);
   }
 
   async listUpstreamConfigs(): Promise<StoredVaultUpstreamRecord[]> {
@@ -393,6 +493,11 @@ function readSecretRow(row: RuntimeRow): StoredVaultSecretRecord {
     description: row.description == null ? undefined : readString(row, "description"),
     createdAt: readString(row, "created_at"),
     updatedAt: readString(row, "updated_at"),
+    expiresAt: row.expires_at == null ? undefined : readString(row, "expires_at"),
+    keyProvider: row.provider == null ? undefined : readString(row, "provider"),
+    rotationUrl: row.rotation_url == null ? undefined : readString(row, "rotation_url"),
+    lastRotatedAt: row.last_rotated_at == null ? undefined : readString(row, "last_rotated_at"),
+    remindedTier: row.reminded_tier == null ? undefined : (readString(row, "reminded_tier") as VaultReminderTier),
   };
 }
 

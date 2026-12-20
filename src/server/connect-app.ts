@@ -6,6 +6,7 @@ import type { RuntimeLogger, TransitFileUpload } from "../core/types.ts";
 import type { McpOAuthClientMetadata } from "../custom-mcp/definition.ts";
 import type { IProviderLoader } from "../providers/provider-loader.ts";
 import type { VaultCrypto } from "../vault/vault-crypto.ts";
+import type { VaultReminderWebhook } from "../vault/vault-service.ts";
 import type { VaultKeySource } from "../vault/vault-types.ts";
 import type { RuntimeJwtVerifier } from "./api/runtime-jwt.ts";
 import type { ITransitFileService } from "./files/transit-file-store.ts";
@@ -62,6 +63,8 @@ export interface ConnectAppOptions {
   /** Raw master key for Vault encryption; falls back to `vaultEncryptionKeyFallback` when unset. */
   vaultMasterKey?: string;
   vaultEncryptionKeyFallback?: string;
+  /** Webhook for daily Vault expiry reminders (`VAULT_REMINDER_WEBHOOK_URL` / `_TOKEN`). */
+  vaultReminderWebhook?: VaultReminderWebhook;
   adminToken?: string;
   runtimeToken?: string;
   eventVerifyToken?: string;
@@ -195,6 +198,7 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
     store: options.runtimeDatabase.vaultStore,
     crypto: resolvedVaultCrypto.crypto,
     keySource: resolvedVaultCrypto.keySource,
+    reminderWebhook: options.vaultReminderWebhook,
   });
   const actions = new ActionRunner({
     network,

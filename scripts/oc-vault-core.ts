@@ -57,8 +57,42 @@ export type ParsedOcVaultCommand =
       name: string;
       description?: string;
       ifAbsent: boolean;
+      meta: OcVaultKeyMeta;
+      origin?: string;
+    }
+  | {
+      kind: "meta";
+      scope: OcVaultScope;
+      folder: string;
+      name: string;
+      meta: OcVaultKeyMeta;
+      origin?: string;
+    }
+  | {
+      kind: "expiring";
+      days: number;
+      scope?: OcVaultScope;
+      json: boolean;
       origin?: string;
     };
+
+/** Expiry metadata sent to the admin API: absent = keep, `null` = clear. */
+export interface OcVaultKeyMeta {
+  expires_at?: string | null;
+  provider?: string | null;
+  rotation_url?: string | null;
+}
+
+/** One row of `oc-vault expiring` (never contains a value or hint). */
+export interface OcVaultExpiringItem {
+  scope: OcVaultScope;
+  folder: string;
+  name: string;
+  expires_at: string;
+  days_left: number;
+  provider: string | null;
+  rotation_url: string | null;
+}
 
 /** One secret entry registered with `SecretRedactor`. */
 export interface RedactorSecretEntry {
@@ -130,9 +164,15 @@ export function parseOcVaultArgs(argv: readonly string[]): ParsedOcVaultCommand 
   if (subcommand === "put") {
     return parsePutArgs(argv.slice(1));
   }
+  if (subcommand === "meta") {
+    return parseMetaArgs(argv.slice(1));
+  }
+  if (subcommand === "expiring") {
+    return parseExpiringArgs(argv.slice(1));
+  }
 
   throw new OcVaultError(
-    `Unknown command '${subcommand}'. Expected 'list', 'run' or 'put'. Run 'oc-vault --help' for usage.`,
+    `Unknown command '${subcommand}'. Expected 'list', 'run', 'put', 'meta' or 'expiring'. Run 'oc-vault --help' for usage.`,
     2,
   );
 }
@@ -294,6 +334,7 @@ function parsePutArgs(args: readonly string[]): ParsedOcVaultCommand {
   let origin: string | undefined;
   let description: string | undefined;
   let ifAbsent = false;
+  const meta: OcVaultKeyMeta = {};
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
@@ -303,6 +344,11 @@ function parsePutArgs(args: readonly string[]): ParsedOcVaultCommand {
     }
     if (arg === "--value" || arg.startsWith("--value=") || arg === "-v") {
       throw new OcVaultError(putStdinOnlyMessage, 2);
+    }
+    const metaStep = readMetaFlag(args, i, meta, false);
+    if (metaStep !== undefined) {
+      i = metaStep;
+      continue;
     }
     if (arg === "--if-absent") {
       ifAbsent = true;
@@ -383,7 +429,133 @@ function parsePutArgs(args: readonly string[]): ParsedOcVaultCommand {
   if (!name) {
     throw new OcVaultError("Missing KEY name.", 2);
   }
-  return { kind: "put", scope, folder: folder ?? "", name, description, ifAbsent, origin };
+  return { kind: "put", scope, folder: folder ?? "", name, description, ifAbsent, meta, origin };
+}
+
+const metaFlags: Record<string, keyof OcVaultKeyMeta> = {
+  "--expires": "expires_at",
+  "--provider": "provider",
+  "--rotation-url": "rotation_url",
+};
+
+/**
+ * Read `--expires`, `--provider` or `--rotation-url` at `args[i]` into `meta`. Returns the index of the last consumed
+ * arg, or `undefined` when `args[i]` is not a metadata flag. With `allowNone`, the value `none` clears the field.
+ */
+function readMetaFlag(
+  args: readonly string[],
+  i: number,
+  meta: OcVaultKeyMeta,
+  allowNone: boolean,
+): number | undefined {
+  const arg = args[i];
+  const flag = Object.keys(metaFlags).find((name) => arg === name || arg.startsWith(`${name}=`));
+  if (!flag) {
+    return undefined;
+  }
+  const inline = arg !== flag;
+  const value = inline ? arg.slice(flag.length + 1) : args[i + 1];
+  if (!value) {
+    throw new OcVaultError(`${flag} requires a value.`, 2);
+  }
+  const field = metaFlags[flag];
+  if (allowNone && value === "none") {
+    meta[field] = null;
+  } else if (field === "expires_at" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new OcVaultError(`--expires must be YYYY-MM-DD${allowNone ? " or 'none'" : ""}.`, 2);
+  } else if (field === "rotation_url" && !value.startsWith("https://")) {
+    throw new OcVaultError(`--rotation-url must start with https://${allowNone ? " (or be 'none')" : ""}.`, 2);
+  } else {
+    meta[field] = value;
+  }
+  return inline ? i : i + 1;
+}
+
+function parseMetaArgs(args: readonly string[]): ParsedOcVaultCommand {
+  const meta: OcVaultKeyMeta = {};
+  let origin: string | undefined;
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      return { kind: "help" };
+    }
+    const metaStep = readMetaFlag(args, i, meta, true);
+    if (metaStep !== undefined) {
+      i = metaStep;
+      continue;
+    }
+    if (arg === "--origin" || arg.startsWith("--origin=")) {
+      const value = arg === "--origin" ? args[++i] : arg.slice("--origin=".length);
+      if (!value) {
+        throw new OcVaultError("--origin requires a URL value.", 2);
+      }
+      origin = value;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new OcVaultError(`Unknown option '${arg}' for 'oc-vault meta'.`, 2);
+    }
+    positionals.push(arg);
+  }
+  const parts = normalizeFolderPath(positionals[0]).split("/");
+  if (positionals.length !== 1 || parts.length < 2 || !isOcVaultScope(parts[0])) {
+    throw new OcVaultError("'oc-vault meta' requires one <personal|work>/<folder>/<KEY> path.", 2);
+  }
+  if (Object.keys(meta).length === 0) {
+    throw new OcVaultError("'oc-vault meta' needs at least one of --expires, --provider, --rotation-url.", 2);
+  }
+  return {
+    kind: "meta",
+    scope: parts[0],
+    folder: parts.slice(1, -1).join("/"),
+    name: parts[parts.length - 1],
+    meta,
+    origin,
+  };
+}
+
+function parseExpiringArgs(args: readonly string[]): ParsedOcVaultCommand {
+  let days = 30;
+  let scope: OcVaultScope | undefined;
+  let json = false;
+  let origin: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      return { kind: "help" };
+    }
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (arg === "--days" || arg.startsWith("--days=")) {
+      const value = arg === "--days" ? args[++i] : arg.slice("--days=".length);
+      days = Number(value);
+      if (!Number.isInteger(days) || days < 0) {
+        throw new OcVaultError("--days must be a non-negative whole number.", 2);
+      }
+      continue;
+    }
+    if (arg === "--scope" || arg.startsWith("--scope=")) {
+      const value = arg === "--scope" ? args[++i] : arg.slice("--scope=".length);
+      if (value !== "all" && !isOcVaultScope(value)) {
+        throw new OcVaultError("--scope must be 'personal', 'work' or 'all'.", 2);
+      }
+      scope = value === "all" ? undefined : value;
+      continue;
+    }
+    if (arg === "--origin" || arg.startsWith("--origin=")) {
+      const value = arg === "--origin" ? args[++i] : arg.slice("--origin=".length);
+      if (!value) {
+        throw new OcVaultError("--origin requires a URL value.", 2);
+      }
+      origin = value;
+      continue;
+    }
+    throw new OcVaultError(`Unknown argument '${arg}' for 'oc-vault expiring'.`, 2);
+  }
+  return { kind: "expiring", days, scope, json, origin };
 }
 
 function parseEnvBinding(raw: string): VaultEnvBinding {
@@ -1031,7 +1203,7 @@ function readHiddenLine(stdin: OcVaultStdin): Promise<string> {
 /** Admin API call (`/api/vault/keys`). Error text is never built from the request body. */
 async function callAdminVaultApi(
   config: OcVaultClientConfig,
-  method: "GET" | "PUT",
+  method: "GET" | "PUT" | "PATCH",
   path: string,
   body: Record<string, unknown> | undefined,
   fetcher: OcVaultFetch = fetch,
@@ -1076,7 +1248,14 @@ async function callAdminVaultApi(
 /** Create or update one vault secret through the admin route. Returns only `created` or `updated` (never value or hint). */
 export async function putVaultSecret(
   config: OcVaultClientConfig,
-  target: { scope: OcVaultScope; folder: string; name: string; description?: string; ifAbsent: boolean },
+  target: {
+    scope: OcVaultScope;
+    folder: string;
+    name: string;
+    description?: string;
+    ifAbsent: boolean;
+    meta?: OcVaultKeyMeta;
+  },
   value: string,
   fetcher?: OcVaultFetch,
 ): Promise<"created" | "updated" | "skipped"> {
@@ -1108,10 +1287,79 @@ export async function putVaultSecret(
       name: target.name,
       value,
       ...(target.description !== undefined ? { description: target.description } : {}),
+      ...target.meta,
     },
     fetcher,
   );
   return exists ? "updated" : "created";
+}
+
+/** Set or clear expiry metadata on an existing key without sending or reading its value. */
+export async function updateVaultKeyMeta(
+  config: OcVaultClientConfig,
+  target: { scope: OcVaultScope; folder: string; name: string; meta: OcVaultKeyMeta },
+  fetcher?: OcVaultFetch,
+): Promise<void> {
+  await callAdminVaultApi(
+    config,
+    "PATCH",
+    "/api/vault/keys/meta",
+    { scope: target.scope, folder: target.folder, name: target.name, ...target.meta },
+    fetcher,
+  );
+}
+
+/** Keys with `expires_at` within `days` days (or already expired), soonest first. Only non-secret fields are copied. */
+export async function listExpiringVaultKeys(
+  config: OcVaultClientConfig,
+  options: { days: number; scope?: OcVaultScope; now?: Date; fetcher?: OcVaultFetch },
+): Promise<OcVaultExpiringItem[]> {
+  const query = options.scope ? `?scope=${encodeURIComponent(options.scope)}` : "";
+  const listed = await callAdminVaultApi(config, "GET", `/api/vault/keys${query}`, undefined, options.fetcher);
+  const now = (options.now ?? new Date()).getTime();
+  const items: OcVaultExpiringItem[] = [];
+  for (const raw of Array.isArray(listed.items) ? listed.items : []) {
+    const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const expiresAt = typeof item.expires_at === "string" ? item.expires_at : "";
+    const expiresMs = Date.parse(expiresAt);
+    if (Number.isNaN(expiresMs) || !isOcVaultScope(item.scope)) {
+      continue;
+    }
+    // Same rounding as the Worker reminder: "expires in 3 hours" is 1 day left.
+    const daysLeft = Math.ceil((expiresMs - now) / 86_400_000);
+    if (daysLeft > options.days) {
+      continue;
+    }
+    items.push({
+      scope: item.scope,
+      folder: typeof item.folder === "string" ? item.folder : "",
+      name: typeof item.name === "string" ? item.name : "",
+      expires_at: expiresAt,
+      days_left: daysLeft,
+      provider: typeof item.key_provider === "string" ? item.key_provider : null,
+      rotation_url: typeof item.rotation_url === "string" ? item.rotation_url : null,
+    });
+  }
+  return items.sort((a, b) => a.days_left - b.days_left);
+}
+
+/** Format `oc-vault expiring` rows as an aligned plain-text table. */
+export function formatExpiringTable(items: readonly OcVaultExpiringItem[]): string {
+  if (items.length === 0) {
+    return "(no keys expiring)";
+  }
+  const headers = ["KEY", "EXPIRES", "DAYS_LEFT", "PROVIDER", "ROTATION_URL"];
+  const rows = items.map((item) => [
+    `${item.scope}/${item.folder ? `${item.folder}/` : ""}${item.name}`,
+    item.expires_at,
+    item.days_left <= 0 ? `expired (${item.days_left})` : String(item.days_left),
+    item.provider ?? "-",
+    item.rotation_url ?? "-",
+  ]);
+  const widths = headers.map((header, idx) => Math.max(header.length, ...rows.map((row) => row[idx].length)));
+  const renderRow = (cols: readonly string[]): string =>
+    cols.map((col, idx) => (idx === cols.length - 1 ? col : col.padEnd(widths[idx]))).join("  ");
+  return [renderRow(headers), ...rows.map(renderRow)].join("\n");
 }
 
 /** Format `vault.list_keys` metadata as an aligned plain-text table (never contains values). */
@@ -1237,6 +1485,9 @@ export function getOcVaultHelpText(): string {
     "  oc-vault run --scope <personal|work> [--folder <path>] --env VAR[=key_name] [--env ...] -- <command...>",
     '  oc-vault put <scope>/<folder>/<KEY> [--description "..."] [--if-absent]   (value from stdin only)',
     '  oc-vault put --scope <scope> --folder <folder> <KEY> [--description "..."] [--if-absent]',
+    "      [--expires YYYY-MM-DD] [--provider <name>] [--rotation-url https://...]   (optional on either put form)",
+    "  oc-vault meta <scope>/<folder>/<KEY> [--expires YYYY-MM-DD|none] [--provider <name>|none] [--rotation-url <url>|none]",
+    "  oc-vault expiring [--days 30] [--scope personal|work|all] [--json]",
     "",
     "Write a key (admin token required; the value is NEVER an argument):",
     '  pbpaste | oc-vault put personal/board/hosts/mba-datax/BOARD_OWNER_KEY --description "board owner key"',
@@ -1318,6 +1569,34 @@ export async function executeOcVaultCli(
         return 3;
       }
       out.write(`${outcome}: ${label}\n`);
+      return 0;
+    }
+
+    if (parsed.kind === "meta") {
+      const adminConfig = resolveOcVaultAdminConfig({
+        originOverride: parsed.origin,
+        env: io.env,
+        homeDir: io.homeDir,
+      });
+      await updateVaultKeyMeta(adminConfig, parsed, io.fetcher);
+      out.write(`meta updated: ${parsed.scope}/${parsed.folder ? `${parsed.folder}/` : ""}${parsed.name}\n`);
+      return 0;
+    }
+
+    if (parsed.kind === "expiring") {
+      const adminConfig = resolveOcVaultAdminConfig({
+        originOverride: parsed.origin,
+        env: io.env,
+        homeDir: io.homeDir,
+      });
+      const items = await listExpiringVaultKeys(adminConfig, {
+        days: parsed.days,
+        scope: parsed.scope,
+        fetcher: io.fetcher,
+      });
+      out.write(
+        parsed.json ? `${JSON.stringify({ days: parsed.days, items }, null, 2)}\n` : `${formatExpiringTable(items)}\n`,
+      );
       return 0;
     }
 

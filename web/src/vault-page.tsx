@@ -4,6 +4,7 @@ import type { ReactNode, SubmitEvent } from "react";
 import { useTranslate } from "@embra/i18n/react";
 import {
   AlertTriangle,
+  ArrowUpDown,
   Briefcase,
   Check,
   CheckCircle2,
@@ -78,6 +79,11 @@ export interface VaultKeyMetadata {
   updated_at: string;
   hint: string;
   description?: string;
+  expires_at?: string;
+  key_provider?: string;
+  rotation_url?: string;
+  last_rotated_at?: string;
+  reminded_tier?: string;
 }
 
 export interface VaultFolderNode {
@@ -111,6 +117,9 @@ interface KeyDraft {
   name: string;
   value: string;
   description: string;
+  expiresAt: string;
+  keyProvider: string;
+  rotationUrl: string;
 }
 
 interface MoveDraft {
@@ -155,6 +164,28 @@ const COPY_FEEDBACK_MS = 2_000;
 const REVEAL_AUTO_HIDE_MS = 15_000;
 
 /** Stable row identifier for a `(scope, folder, name)` key namespace entry. */
+/** Whole days until `expiresAt`, rounded up like the Worker reminder; `undefined` when unset or unparseable. */
+export function vaultExpiryDaysLeft(expiresAt: string | undefined, now: Date): number | undefined {
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : Number.NaN;
+  return Number.isNaN(expiresMs) ? undefined : Math.ceil((expiresMs - now.getTime()) / 86_400_000);
+}
+
+/** Expired or <=1 day is an error, <=7 days a warning, anything later stays muted. */
+export function vaultExpiryTone(daysLeft: number): "error" | "warning" | undefined {
+  if (daysLeft <= 1) return "error";
+  if (daysLeft <= 7) return "warning";
+  return undefined;
+}
+
+/** Soonest expiry first; keys without an expiry keep their order after the rest. */
+export function sortVaultKeysByExpiry(items: readonly VaultKeyMetadata[]): VaultKeyMetadata[] {
+  const at = (item: VaultKeyMetadata): number => {
+    const value = item.expires_at ? Date.parse(item.expires_at) : Number.NaN;
+    return Number.isNaN(value) ? Number.POSITIVE_INFINITY : value;
+  };
+  return [...items].sort((left, right) => at(left) - at(right));
+}
+
 export function vaultKeyRowId(item: Pick<VaultKeyMetadata, "scope" | "folder" | "name">): string {
   return `${item.scope}\0${item.folder}\0${item.name}`;
 }
@@ -411,6 +442,7 @@ export function VaultPage(): ReactNode {
 
   const [selection, setSelection] = useState<VaultSelection>({ kind: "all" });
   const [searchQuery, setSearchQuery] = useState("");
+  const [sortByExpiry, setSortByExpiry] = useState(false);
   const [customFolders, setCustomFolders] = useState<Record<VaultScope, string[]>>(readPersistedCustomFolders);
   const [expandedScopes, setExpandedScopes] = useState<Record<VaultScope, boolean>>({ personal: true, work: true });
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(() => new Set());
@@ -541,6 +573,11 @@ export function VaultPage(): ReactNode {
   const filteredKeys = useMemo(
     () => filterVaultKeysBySelection(keys, selection, searchQuery),
     [keys, selection, searchQuery],
+  );
+
+  const displayedKeys = useMemo(
+    () => (sortByExpiry ? sortVaultKeysByExpiry(filteredKeys) : filteredKeys),
+    [filteredKeys, sortByExpiry],
   );
 
   const selectedKeys = useMemo(
@@ -843,6 +880,9 @@ export function VaultPage(): ReactNode {
       name: "",
       value: "",
       description: "",
+      expiresAt: "",
+      keyProvider: "",
+      rotationUrl: "",
     });
   }
 
@@ -856,6 +896,9 @@ export function VaultPage(): ReactNode {
       name: item.name,
       value: "",
       description: item.description ?? "",
+      expiresAt: item.expires_at?.slice(0, 10) ?? "",
+      keyProvider: item.key_provider ?? "",
+      rotationUrl: item.rotation_url ?? "",
     });
   }
 
@@ -872,6 +915,9 @@ export function VaultPage(): ReactNode {
         name: keyDraft.name.trim(),
         value: keyDraft.value,
         description: keyDraft.description.trim() || undefined,
+        expires_at: keyDraft.expiresAt || null,
+        provider: keyDraft.keyProvider.trim() || null,
+        rotation_url: keyDraft.rotationUrl.trim() || null,
       });
       toast.success(
         keyDraft.mode === "rotate"
@@ -1413,6 +1459,15 @@ export function VaultPage(): ReactNode {
                   className="vault-search-input"
                 />
               </div>
+              <Button
+                variant={sortByExpiry ? "secondary" : "outline"}
+                size="sm"
+                aria-pressed={sortByExpiry}
+                onClick={() => setSortByExpiry((prev) => !prev)}
+              >
+                <ArrowUpDown size={14} />
+                {t("vault.sortByExpiry")}
+              </Button>
               <Button size="sm" onClick={openCreateKeyDialog} disabled={!encryptionReady}>
                 <Plus size={15} />
                 {t("vault.addKey")}
@@ -1498,8 +1553,9 @@ export function VaultPage(): ReactNode {
             </div>
           ) : (
             <div className="vault-key-list" role="list">
-              {filteredKeys.map((item) => {
+              {displayedKeys.map((item) => {
                 const rowId = vaultKeyRowId(item);
+                const daysLeft = vaultExpiryDaysLeft(item.expires_at, new Date());
                 const isSelected = selectedRowIds.has(rowId);
                 const isCopying = copyingId === rowId;
                 const isCopied = copiedId === rowId;
@@ -1549,6 +1605,17 @@ export function VaultPage(): ReactNode {
                         {item.hint}
                       </code>
                       <span className="vault-key-updated">{formatDate(item.updated_at)}</span>
+                      {daysLeft !== undefined && item.expires_at ? (
+                        <span title={t("vault.expiry.expiresOn", { date: item.expires_at })}>
+                          <Badge tone={vaultExpiryTone(daysLeft)}>
+                            {daysLeft <= 0
+                              ? t("vault.expiry.expired")
+                              : daysLeft <= 14
+                                ? t("vault.expiry.daysLeft", { count: daysLeft })
+                                : item.expires_at.slice(0, 10)}
+                          </Badge>
+                        </span>
+                      ) : null}
                     </div>
 
                     <div className="vault-key-actions">
@@ -1873,6 +1940,41 @@ export function VaultPage(): ReactNode {
                   value={keyDraft.description}
                   onChange={(event) => setKeyDraft({ ...keyDraft, description: event.target.value })}
                   placeholder={t("vault.fields.descriptionPlaceholder")}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="vault-field-row">
+                <div className="field">
+                  <Label htmlFor="vault-key-expires">{t("vault.fields.expires")}</Label>
+                  <Input
+                    id="vault-key-expires"
+                    type="date"
+                    value={keyDraft.expiresAt}
+                    onChange={(event) => setKeyDraft({ ...keyDraft, expiresAt: event.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <Label htmlFor="vault-key-provider">{t("vault.fields.keyProvider")}</Label>
+                  <Input
+                    id="vault-key-provider"
+                    value={keyDraft.keyProvider}
+                    onChange={(event) => setKeyDraft({ ...keyDraft, keyProvider: event.target.value })}
+                    placeholder="stripe"
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <Label htmlFor="vault-key-rotation-url">{t("vault.fields.rotationUrl")}</Label>
+                <Input
+                  id="vault-key-rotation-url"
+                  type="url"
+                  pattern="https://.*"
+                  value={keyDraft.rotationUrl}
+                  onChange={(event) => setKeyDraft({ ...keyDraft, rotationUrl: event.target.value })}
+                  placeholder="https://"
                   autoComplete="off"
                 />
               </div>

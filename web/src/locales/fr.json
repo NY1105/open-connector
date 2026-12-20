@@ -1075,7 +1075,10 @@
       "config": "Configuration",
       "optionalForServiceToken": "Facultatif avec un jeton de service",
       "baseUrl": "Point de terminaison",
-      "baseUrlOptional": "URL de base HTTPS personnalisée (facultatif)"
+      "baseUrlOptional": "URL de base HTTPS personnalisée (facultatif)",
+      "expires": "Expiration (facultatif)",
+      "keyProvider": "Émetteur (facultatif)",
+      "rotationUrl": "URL de rotation (facultatif)"
     },
     "copy": "Copier",
     "copied": "Copié",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "Dernière utilisation : {{date}}",
     "biometricNeverUsed": "Jamais utilisé",
     "biometricUnsupported": "Ce navigateur ou cette origine non-HTTPS ne prend pas en charge les clés WebAuthn Touch ID / Face ID.",
-    "biometricRemoveAria": "Supprimer l'appareil biométrique {{label}}"
+    "biometricRemoveAria": "Supprimer l'appareil biométrique {{label}}",
+    "sortByExpiry": "Trier par expiration",
+    "expiry": {
+      "expired": "Expirée",
+      "daysLeft": "{{count}} j restants",
+      "expiresOn": "Expire le {{date}}"
+    }
   }
 }
