@@ -1,4 +1,4 @@
-import type { VaultService } from "../../vault/vault-service.ts";
+import type { VaultSecretMetaInput, VaultService } from "../../vault/vault-service.ts";
 import type { VaultScope, VaultUpstreamProviderKind } from "../../vault/vault-types.ts";
 import type { Context } from "hono";
 
@@ -126,8 +126,24 @@ export function createVaultRoutes({ vault, publicOrigin, unlockSigningSecret }: 
     const value = typeof body.value === "string" ? body.value : "";
     const folder = typeof body.folder === "string" ? body.folder : undefined;
     const description = typeof body.description === "string" ? body.description : undefined;
-    const item = await vault.putSecret({ scope, name, value, folder, description });
+    const item = await vault.putSecret({ scope, name, value, folder, description, ...readSecretMeta(body) });
     return context.json({ item });
+  });
+
+  app.patch("/vault/keys/meta", async (context) => {
+    const body = await readJsonBody(context, vaultRequestMaxBytes);
+    const item = await vault.updateSecretMeta({
+      scope: typeof body.scope === "string" ? body.scope : "",
+      folder: typeof body.folder === "string" ? body.folder : undefined,
+      name: typeof body.name === "string" ? body.name : "",
+      ...readSecretMeta(body),
+    });
+    return context.json({ item });
+  });
+
+  app.post("/vault/check-expiring", async (context) => {
+    const body = await readJsonBody(context, vaultRequestMaxBytes);
+    return context.json(await vault.checkExpiring({ dryRun: body.dryRun !== false }));
   });
 
   app.post("/vault/keys/reveal", async (context) => {
@@ -349,6 +365,13 @@ export function createVaultRoutes({ vault, publicOrigin, unlockSigningSecret }: 
   });
 
   return app;
+}
+
+/** Read optional expiry metadata: an absent field keeps the stored value, `null` or `""` clears it. */
+function readSecretMeta(body: Record<string, unknown>): VaultSecretMetaInput {
+  const read = (field: string): string | null | undefined =>
+    typeof body[field] === "string" || body[field] === null ? (body[field] as string | null) : undefined;
+  return { expiresAt: read("expires_at"), keyProvider: read("provider"), rotationUrl: read("rotation_url") };
 }
 
 function applyNoStoreHeaders(context: Context): void {

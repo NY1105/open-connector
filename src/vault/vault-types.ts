@@ -89,7 +89,16 @@ export interface VaultKeyMetadata {
   updated_at: string;
   hint: string;
   description?: string;
+  /** Non-secret expiry metadata (admin listings only). `key_provider` is the issuing service, such as `stripe`. */
+  expires_at?: string;
+  key_provider?: string;
+  rotation_url?: string;
+  last_rotated_at?: string;
+  reminded_tier?: VaultReminderTier;
 }
+
+/** Reminder tiers in ascending urgency. */
+export type VaultReminderTier = "14d" | "7d" | "1d" | "expired";
 
 /** Decrypted secret payload returned only by `vault.get_secret` to an authorized, scope-matched caller. */
 export interface VaultSecretValue {
@@ -112,6 +121,11 @@ export interface StoredVaultSecretRecord {
   description?: string;
   createdAt: string;
   updatedAt: string;
+  expiresAt?: string;
+  keyProvider?: string;
+  rotationUrl?: string;
+  lastRotatedAt?: string;
+  remindedTier?: VaultReminderTier;
 }
 
 /** Encrypted upstream adapter config stored per scope. */

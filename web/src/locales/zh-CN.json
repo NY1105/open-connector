@@ -1075,7 +1075,10 @@
       "config": "配置",
       "optionalForServiceToken": "使用服务令牌时可选",
       "baseUrl": "服务端点",
-      "baseUrlOptional": "自定义 HTTPS 地址（可选）"
+      "baseUrlOptional": "自定义 HTTPS 地址（可选）",
+      "expires": "过期日期（可选）",
+      "keyProvider": "签发方（可选）",
+      "rotationUrl": "轮换链接（可选）"
     },
     "copy": "复制",
     "copied": "已复制",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "上次使用：{{date}}",
     "biometricNeverUsed": "从未使用",
     "biometricUnsupported": "当前浏览器或非 HTTPS 来源不支持 Touch ID / Face ID WebAuthn 通行密钥。",
-    "biometricRemoveAria": "移除生物识别设备 {{label}}"
+    "biometricRemoveAria": "移除生物识别设备 {{label}}",
+    "sortByExpiry": "按过期时间排序",
+    "expiry": {
+      "expired": "已过期",
+      "daysLeft": "剩余 {{count}} 天",
+      "expiresOn": "{{date}} 过期"
+    }
   }
 }

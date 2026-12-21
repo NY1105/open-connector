@@ -1,6 +1,7 @@
 import type { ProviderFetch } from "../providers/provider-runtime.ts";
 import type { IVaultStore } from "../server/storage/vault-store.ts";
 import type { VaultDotEnvEntry, VaultExportDuplicate, VaultExportKeyRef } from "./vault-dotenv.ts";
+import type { VaultExpiryItem, VaultReminderPayload } from "./vault-expiry.ts";
 import type {
   DopplerUpstreamConfig,
   InfisicalUpstreamConfig,
@@ -23,6 +24,7 @@ import { Buffer } from "node:buffer";
 import { ExecutionError } from "../core/execution-error.ts";
 import { buildSecretAad, buildUpstreamAad, VaultCrypto } from "./vault-crypto.ts";
 import { findDuplicateExportNames, formatDotEnv, suggestDotEnvFilename } from "./vault-dotenv.ts";
+import { isValidExpiresAt, selectDueReminders, utcDay } from "./vault-expiry.ts";
 import {
   computeSecretHint,
   isValidVaultKeyName,
@@ -54,14 +56,42 @@ export interface VaultServiceOptions {
   crypto?: VaultCrypto;
   keySource?: VaultKeySource;
   fetcher?: ProviderFetch;
+  /** Daily expiry reminders POST to this webhook. Unset means reminders are skipped. */
+  reminderWebhook?: VaultReminderWebhook;
 }
 
-export interface PutVaultSecretInput {
+export interface VaultReminderWebhook {
+  url?: string;
+  token?: string;
+}
+
+/** Expiry metadata fields: `undefined` keeps the stored value, `null` or `""` clears it. */
+export interface VaultSecretMetaInput {
+  expiresAt?: string | null;
+  keyProvider?: string | null;
+  rotationUrl?: string | null;
+}
+
+export interface PutVaultSecretInput extends VaultSecretMetaInput {
   scope: string;
   name: string;
   value: string;
   folder?: string;
   description?: string;
+}
+
+export interface UpdateVaultSecretMetaInput extends VaultSecretMetaInput {
+  scope: string;
+  folder?: string;
+  name: string;
+}
+
+export interface VaultExpiryCheckResult {
+  date: string;
+  dryRun: boolean;
+  items: VaultExpiryItem[];
+  webhook: "dry_run" | "no_items" | "not_configured" | "sent" | "failed";
+  status?: number;
 }
 
 export interface MoveVaultSecretInput {
@@ -109,6 +139,7 @@ export interface CompleteWebAuthnAuthenticationInput {
 }
 
 const maxVaultExportItems = 200;
+const dailyExpiryCheckKey = "vault_expiry_last_day";
 const webAuthnUserIdBase64Url = toBase64Url(new TextEncoder().encode("open-connector-vault-owner"));
 
 /**
@@ -120,12 +151,14 @@ export class VaultService {
   private readonly crypto?: VaultCrypto;
   private readonly keySource: VaultKeySource;
   private readonly fetcher?: ProviderFetch;
+  private readonly reminderWebhook?: VaultReminderWebhook;
 
   constructor(options: VaultServiceOptions) {
     this.store = options.store;
     this.crypto = options.crypto;
     this.keySource = options.keySource ?? (options.crypto ? "vault_master_key" : "none");
     this.fetcher = options.fetcher;
+    this.reminderWebhook = options.reminderWebhook;
   }
 
   getStatus(): VaultStatus {
@@ -154,17 +187,7 @@ export class VaultService {
   async listAdminKeys(scope?: VaultScope, folderInput?: string): Promise<VaultKeyMetadata[]> {
     const folderFilter = requireFolder(folderInput);
     const records = await this.store.listSecrets(scope);
-    return records
-      .filter((record) => matchesVaultFolder(record.folder, folderFilter))
-      .map((record) => ({
-        name: record.name,
-        scope: record.scope,
-        folder: record.folder,
-        provider: "cloudflare_vault",
-        updated_at: record.updatedAt,
-        hint: record.hint,
-        description: record.description,
-      }));
+    return records.filter((record) => matchesVaultFolder(record.folder, folderFilter)).map(toAdminKeyMetadata);
   }
 
   /** Admin create or rotate one encrypted secret in the built-in Cloudflare Vault (`(scope, folder, name)`). */
@@ -176,31 +199,110 @@ export class VaultService {
     if (typeof input.value !== "string" || input.value.length === 0) {
       throw new ExecutionError("invalid_input", "Secret value must be a non-empty string.", "invalid_input");
     }
+    const meta = parseSecretMeta(input);
     const existing = await this.store.getSecret(scope, name, folder);
     const description =
       input.description !== undefined ? normalizeOptionalText(input.description, 256) : existing?.description;
     const now = new Date().toISOString();
     const ciphertext = await crypto.encrypt(input.value, buildSecretAad(scope, name, folder));
-    const hint = computeSecretHint(input.value);
-    await this.store.upsertSecret({
+    const record: StoredVaultSecretRecord = {
       scope,
       name,
       folder,
       ciphertext,
-      hint,
+      hint: computeSecretHint(input.value),
       description,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
-    });
-    return {
-      name,
-      scope,
-      folder,
-      provider: "cloudflare_vault",
-      updated_at: now,
-      hint,
-      description,
+      expiresAt: mergeMeta(meta.expiresAt, existing?.expiresAt),
+      keyProvider: mergeMeta(meta.keyProvider, existing?.keyProvider),
+      rotationUrl: mergeMeta(meta.rotationUrl, existing?.rotationUrl),
+      // Writing a value is a rotation: restart the reminder tiers.
+      lastRotatedAt: now,
+      remindedTier: undefined,
     };
+    await this.store.upsertSecret(record);
+    return toAdminKeyMetadata(record);
+  }
+
+  /** Admin update of expiry metadata only; never reads or rewrites the secret value. */
+  async updateSecretMeta(input: UpdateVaultSecretMetaInput): Promise<VaultKeyMetadata> {
+    const scope = requireScope(input.scope);
+    const name = requireKeyName(input.name);
+    const meta = parseSecretMeta(input);
+    const existing = await this.resolveSingleSecretForAdmin(scope, name, input.folder);
+    if (!existing) {
+      throw new ExecutionError(
+        "vault_secret_not_found",
+        `Secret '${name}' was not found in scope '${scope}'.`,
+        "not_found",
+      );
+    }
+    const expiresAt = mergeMeta(meta.expiresAt, existing.expiresAt);
+    const updated = await this.store.updateSecretMeta(scope, existing.folder, name, {
+      expiresAt,
+      keyProvider: mergeMeta(meta.keyProvider, existing.keyProvider),
+      rotationUrl: mergeMeta(meta.rotationUrl, existing.rotationUrl),
+      remindedTier: expiresAt === existing.expiresAt ? existing.remindedTier : undefined,
+    });
+    if (!updated) {
+      throw new ExecutionError(
+        "vault_secret_not_found",
+        `Secret '${name}' was not found in scope '${scope}'.`,
+        "not_found",
+      );
+    }
+    return toAdminKeyMetadata(updated);
+  }
+
+  /**
+   * Find keys that entered a newer reminder tier and, unless `dryRun`, POST them to the reminder webhook.
+   * `reminded_tier` advances only after a 2xx response, so a failed delivery is retried on the next run.
+   */
+  async checkExpiring(options: { dryRun: boolean; now?: Date }): Promise<VaultExpiryCheckResult> {
+    const now = options.now ?? new Date();
+    const date = utcDay(now);
+    const items = selectDueReminders(await this.store.listSecrets(), now);
+    const result = (webhook: VaultExpiryCheckResult["webhook"], status?: number): VaultExpiryCheckResult => ({
+      date,
+      dryRun: options.dryRun,
+      items,
+      webhook,
+      status,
+    });
+    if (options.dryRun) return result("dry_run");
+    if (items.length === 0) return result("no_items");
+    const url = this.reminderWebhook?.url?.trim();
+    if (!url) return result("not_configured");
+
+    const payload: VaultReminderPayload = { date, count: items.length, items };
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const token = this.reminderWebhook?.token?.trim();
+    if (token) headers.authorization = `Bearer ${token}`;
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "POST", headers, body: JSON.stringify(payload) });
+    } catch {
+      return result("failed");
+    }
+    if (!response.ok) return result("failed", response.status);
+    await this.store.markReminded(
+      items.flatMap((item) =>
+        item.tier ? [{ scope: item.scope, folder: item.folder, name: item.name, tier: item.tier }] : [],
+      ),
+    );
+    return result("sent", response.status);
+  }
+
+  /** Cron entry: runs `checkExpiring` at most once per UTC day; a failed webhook leaves the day open for retry. */
+  async runDailyExpiryCheck(now: Date = new Date()): Promise<VaultExpiryCheckResult | undefined> {
+    const date = utcDay(now);
+    if ((await this.store.getCronState(dailyExpiryCheckKey)) === date) return undefined;
+    const result = await this.checkExpiring({ dryRun: false, now });
+    if (result.webhook !== "failed") {
+      await this.store.setCronState(dailyExpiryCheckKey, date, now.toISOString());
+    }
+    return result;
   }
 
   /**
@@ -246,16 +348,7 @@ export class VaultService {
         "not_found",
       );
     }
-    const updated = result.record;
-    return {
-      name: updated.name,
-      scope: updated.scope,
-      folder: updated.folder,
-      provider: "cloudflare_vault",
-      updated_at: updated.updatedAt,
-      hint: updated.hint,
-      description: updated.description,
-    };
+    return toAdminKeyMetadata(result.record);
   }
 
   /** Admin delete one built-in secret (`(scope, folder, name)`). Rejects ambiguous deletes when folder is omitted. */
@@ -1071,6 +1164,69 @@ async function decryptSecretRecord(crypto: VaultCrypto, record: StoredVaultSecre
       `Secret '${record.name}' could not be decrypted for scope '${record.scope}'.`,
       "internal",
     );
+  }
+}
+
+function toAdminKeyMetadata(record: StoredVaultSecretRecord): VaultKeyMetadata {
+  return {
+    name: record.name,
+    scope: record.scope,
+    folder: record.folder,
+    provider: "cloudflare_vault",
+    updated_at: record.updatedAt,
+    hint: record.hint,
+    description: record.description,
+    expires_at: record.expiresAt,
+    key_provider: record.keyProvider,
+    rotation_url: record.rotationUrl,
+    last_rotated_at: record.lastRotatedAt,
+    reminded_tier: record.remindedTier,
+  };
+}
+
+/** `undefined` = keep the stored value, `null` = clear it. */
+interface ParsedSecretMeta {
+  expiresAt?: string | null;
+  keyProvider?: string | null;
+  rotationUrl?: string | null;
+}
+
+function mergeMeta(next: string | null | undefined, stored: string | undefined): string | undefined {
+  return next === undefined ? stored : (next ?? undefined);
+}
+
+/** Validate expiry metadata input. */
+function parseSecretMeta(input: VaultSecretMetaInput): ParsedSecretMeta {
+  const meta: ParsedSecretMeta = {};
+  if (input.expiresAt !== undefined) {
+    const value = input.expiresAt?.trim() || null;
+    if (value !== null && !isValidExpiresAt(value)) {
+      throw new ExecutionError(
+        "invalid_input",
+        "expires_at must be an ISO-8601 date (YYYY-MM-DD) or timestamp.",
+        "invalid_input",
+      );
+    }
+    meta.expiresAt = value;
+  }
+  if (input.keyProvider !== undefined) {
+    meta.keyProvider = normalizeOptionalText(input.keyProvider, 64) ?? null;
+  }
+  if (input.rotationUrl !== undefined) {
+    const value = normalizeOptionalText(input.rotationUrl, 2048);
+    if (value !== undefined && !isHttpsUrl(value)) {
+      throw new ExecutionError("invalid_input", "rotation_url must be an https:// URL.", "invalid_input");
+    }
+    meta.rotationUrl = value ?? null;
+  }
+  return meta;
+}
+
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
   }
 }
 

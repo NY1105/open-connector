@@ -1075,7 +1075,10 @@
       "config": "設定名",
       "optionalForServiceToken": "サービストークン使用時は任意",
       "baseUrl": "エンドポイント",
-      "baseUrlOptional": "カスタム HTTPS ベース URL（任意）"
+      "baseUrlOptional": "カスタム HTTPS ベース URL（任意）",
+      "expires": "有効期限（任意）",
+      "keyProvider": "発行元（任意）",
+      "rotationUrl": "ローテーション URL（任意）"
     },
     "copy": "コピー",
     "copied": "コピー済み",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "最終使用: {{date}}",
     "biometricNeverUsed": "未使用",
     "biometricUnsupported": "このブラウザまたは非 HTTPS オリジンは Touch ID / Face ID の WebAuthn パスキーに対応していません。",
-    "biometricRemoveAria": "生体認証デバイス {{label}} を削除"
+    "biometricRemoveAria": "生体認証デバイス {{label}} を削除",
+    "sortByExpiry": "有効期限順",
+    "expiry": {
+      "expired": "期限切れ",
+      "daysLeft": "残り {{count}} 日",
+      "expiresOn": "{{date}} に期限切れ"
+    }
   }
 }

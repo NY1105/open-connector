@@ -56,6 +56,7 @@ interface TestHarness {
     init?: { method?: string; body?: unknown; headers?: Record<string, string> },
   ): Promise<Response>;
   createScopedToken(name: string, scope?: string): Promise<string>;
+  scheduled(): Promise<void>;
 }
 
 function createHarness(envOverrides: Partial<CloudflareEnv> = {}): TestHarness {
@@ -94,6 +95,11 @@ function createHarness(envOverrides: Partial<CloudflareEnv> = {}): TestHarness {
   return {
     db,
     env,
+    async scheduled() {
+      const pending: Promise<unknown>[] = [];
+      await worker.scheduled({}, env, { waitUntil: (promise) => pending.push(promise), passThroughOnException() {} });
+      await Promise.all(pending);
+    },
     adminRequest: (path, init) => send(path, "test-admin-secret", init),
     runtimeRequest: (path, token, init) => send(path, token, init),
     async createScopedToken(name: string, scope?: string): Promise<string> {
@@ -1267,5 +1273,223 @@ describe("Cloudflare Vault + External Adapters (security & integration)", () => 
     } finally {
       h.db.close();
     }
+  });
+});
+
+describe("Vault expiry metadata and daily reminders", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const secret = "sk-expiry-test-secret-7788zzqq";
+  const hint = secret.slice(-4);
+  const webhookUrl = "https://board.example.test/hooks/vault";
+
+  async function listItems(h: TestHarness): Promise<Array<Record<string, unknown>>> {
+    const response = await h.adminRequest("/api/vault/keys?scope=personal");
+    const text = await response.text();
+    expect(text).not.toContain(secret);
+    return (JSON.parse(text) as { items: Array<Record<string, unknown>> }).items;
+  }
+
+  function stubWebhook(statuses: number[]) {
+    const calls: Array<{ url: string; auth?: string; body: string }> = [];
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        auth: (init?.headers as Record<string, string> | undefined)?.authorization,
+        body: String(init?.body),
+      });
+      return new Response("ok", { status: statuses.shift() ?? 200 });
+    });
+    return calls;
+  }
+
+  it("stores, validates, patches and lists expiry metadata without ever returning the value", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-02-01T09:00:00Z"));
+    const h = createHarness();
+
+    const put = await h.adminRequest("/api/vault/keys", {
+      method: "PUT",
+      body: {
+        scope: "personal",
+        folder: "billing",
+        name: "STRIPE_KEY",
+        value: secret,
+        expires_at: "2027-03-01",
+        provider: "stripe",
+        rotation_url: "https://dashboard.stripe.com/apikeys",
+      },
+    });
+    expect(put.status).toBe(200);
+    expect(await put.text()).not.toContain(secret);
+    const [created] = await listItems(h);
+    expect(created).toMatchObject({
+      name: "STRIPE_KEY",
+      provider: "cloudflare_vault",
+      expires_at: "2027-03-01",
+      key_provider: "stripe",
+      rotation_url: "https://dashboard.stripe.com/apikeys",
+      last_rotated_at: "2027-02-01T09:00:00.000Z",
+    });
+    expect(created.reminded_tier).toBeUndefined();
+
+    for (const body of [
+      { expires_at: "03/01/2027" },
+      { expires_at: "2027-03-01T00:00:00" },
+      { rotation_url: "http://dashboard.stripe.com" },
+      { rotation_url: "javascript:alert(1)" },
+    ]) {
+      const bad = await h.adminRequest("/api/vault/keys/meta", {
+        method: "PATCH",
+        body: { scope: "personal", folder: "billing", name: "STRIPE_KEY", ...body },
+      });
+      expect(bad.status).toBe(400);
+    }
+    const missing = await h.adminRequest("/api/vault/keys/meta", {
+      method: "PATCH",
+      body: { scope: "personal", name: "NOPE", provider: "x" },
+    });
+    expect(missing.status).toBe(404);
+
+    // Metadata-only PATCH: provider changes, rotation URL clears, value and last_rotated_at stay.
+    vi.setSystemTime(new Date("2027-02-02T09:00:00Z"));
+    const patched = await h.adminRequest("/api/vault/keys/meta", {
+      method: "PATCH",
+      body: { scope: "personal", folder: "billing", name: "STRIPE_KEY", provider: "stripe-live", rotation_url: null },
+    });
+    expect(patched.status).toBe(200);
+    const [afterPatch] = await listItems(h);
+    expect(afterPatch).toMatchObject({
+      expires_at: "2027-03-01",
+      key_provider: "stripe-live",
+      last_rotated_at: "2027-02-01T09:00:00.000Z",
+    });
+    expect(afterPatch.rotation_url).toBeUndefined();
+    const reveal = await h.adminRequest("/api/vault/keys/reveal", {
+      body: { scope: "personal", folder: "billing", name: "STRIPE_KEY" },
+    });
+    expect(((await reveal.json()) as { item: { value: string } }).item.value).toBe(secret);
+
+    // A put without metadata fields keeps the stored metadata.
+    await h.adminRequest("/api/vault/keys", {
+      method: "PUT",
+      body: { scope: "personal", folder: "billing", name: "STRIPE_KEY", value: `${secret}-2` },
+    });
+    const [afterRotate] = await listItems(h);
+    expect(afterRotate).toMatchObject({
+      expires_at: "2027-03-01",
+      key_provider: "stripe-live",
+      last_rotated_at: "2027-02-02T09:00:00.000Z",
+    });
+  });
+
+  it("sends each tier once after a 2xx, retries a failed webhook, guards the day, and resets on rotation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-02-01T09:00:00Z"));
+    const h = createHarness();
+    for (const [name, expiresAt] of [
+      ["SOON", "2027-02-06"],
+      ["LATER", "2027-04-01"],
+    ]) {
+      await h.adminRequest("/api/vault/keys", {
+        method: "PUT",
+        body: { scope: "personal", folder: "ops", name, value: secret, expires_at: expiresAt, provider: "github" },
+      });
+    }
+
+    // Dry run is the default and never calls the webhook.
+    let calls = stubWebhook([]);
+    const dry = await h.adminRequest("/api/vault/check-expiring", { body: {} });
+    const dryResult = (await dry.json()) as { webhook: string; items: Array<{ name: string; tier: string }> };
+    expect(dryResult.webhook).toBe("dry_run");
+    expect(dryResult.items.map((item) => [item.name, item.tier])).toEqual([["SOON", "7d"]]);
+    expect(calls).toHaveLength(0);
+
+    // Unset webhook URL: clean no-op that leaves reminded_tier untouched.
+    await h.scheduled();
+    expect(calls).toHaveLength(0);
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBeUndefined();
+
+    // Configure the webhook; the day guard already closed today, so move to the next day.
+    h.env.VAULT_REMINDER_WEBHOOK_URL = webhookUrl;
+    h.env.VAULT_REMINDER_WEBHOOK_TOKEN = "hook-token";
+    vi.setSystemTime(new Date("2027-02-02T09:00:00Z"));
+    calls = stubWebhook([500, 200]);
+    await h.scheduled();
+    expect(calls).toHaveLength(1);
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBeUndefined();
+
+    // Failure left the day open: the next cron tick retries and succeeds.
+    await h.scheduled();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe(webhookUrl);
+    expect(calls[1].auth).toBe("Bearer hook-token");
+    expect(calls[1].body).not.toContain(secret);
+    expect(calls[1].body).not.toContain(hint);
+    expect(JSON.parse(calls[1].body)).toEqual({
+      date: "2027-02-02",
+      count: 1,
+      items: [
+        {
+          scope: "personal",
+          folder: "ops",
+          name: "SOON",
+          provider: "github",
+          expires_at: "2027-02-06",
+          days_left: 4,
+          tier: "7d",
+          rotation_url: null,
+        },
+      ],
+    });
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBe("7d");
+
+    // Same day: guarded. Next day, same tier: deduped, no webhook call.
+    await h.scheduled();
+    vi.setSystemTime(new Date("2027-02-03T09:00:00Z"));
+    await h.scheduled();
+    expect(calls).toHaveLength(2);
+
+    // The tier escalates to 1d.
+    vi.setSystemTime(new Date("2027-02-05T09:00:00Z"));
+    await h.scheduled();
+    expect(calls).toHaveLength(3);
+    expect(JSON.parse(calls[2].body).items[0]).toMatchObject({ name: "SOON", tier: "1d", days_left: 1 });
+
+    // Pushing expires_at forward resets the reminded tier.
+    await h.adminRequest("/api/vault/keys/meta", {
+      method: "PATCH",
+      body: { scope: "personal", folder: "ops", name: "SOON", expires_at: "2027-02-12" },
+    });
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBeUndefined();
+
+    // On-demand send (dryRun: false) delivers and marks the new 7d tier; a value rotation resets it again.
+    const sent = await h.adminRequest("/api/vault/check-expiring", { body: { dryRun: false } });
+    expect(((await sent.json()) as { webhook: string }).webhook).toBe("sent");
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBe("7d");
+    await h.adminRequest("/api/vault/keys", {
+      method: "PUT",
+      body: { scope: "personal", folder: "ops", name: "SOON", value: `${secret}-new` },
+    });
+    expect((await listItems(h)).find((item) => item.name === "SOON")?.reminded_tier).toBeUndefined();
+  });
+
+  it("keeps scheduled() alive when the webhook throws", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-02-01T09:00:00Z"));
+    const h = createHarness({ VAULT_REMINDER_WEBHOOK_URL: webhookUrl });
+    await h.adminRequest("/api/vault/keys", {
+      method: "PUT",
+      body: { scope: "personal", name: "GONE", value: secret, expires_at: "2027-01-01" },
+    });
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("network down");
+    });
+    await expect(h.scheduled()).resolves.toBeUndefined();
+    expect((await listItems(h))[0].reminded_tier).toBeUndefined();
   });
 });

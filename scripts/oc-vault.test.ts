@@ -518,6 +518,7 @@ describe("oc-vault put", () => {
       name: "STRIPE_KEY",
       description: "d",
       ifAbsent: true,
+      meta: {},
       origin: undefined,
     });
     expect(parseOcVaultArgs(["put", "--scope", "personal", "--folder", "/board/hosts/x/", "BOARD_KEY"])).toMatchObject({
@@ -651,5 +652,131 @@ describe("oc-vault put", () => {
         platform: "darwin",
       }).token,
     ).toBe("env_wins");
+  });
+});
+
+describe("oc-vault expiry metadata (put flags, meta, expiring)", () => {
+  const SECRET = "dummy-expiry-secret-Kp4wR";
+  const HINT = SECRET.slice(-4);
+  const env = { OC_VAULT_ADMIN_TOKEN: "admin_test_token", OC_VAULT_ORIGIN: "https://vault.test" };
+
+  function mockApi(items: Array<Record<string, unknown>> = []) {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const fetcher = async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      calls.push({ method, url: String(url), body: typeof init?.body === "string" ? init.body : undefined });
+      if (method === "GET") {
+        // The real server includes the masked hint: no command may print it.
+        return Response.json({ items: items.map((item) => ({ hint: `••••${HINT}`, ...item })) });
+      }
+      return Response.json({ item: { name: "K", scope: "personal", folder: "f", hint: `••••${HINT}` } });
+    };
+    return { calls, fetcher };
+  }
+
+  async function run(argv: string[], api: ReturnType<typeof mockApi>, stdinText = "") {
+    const stdout = captureStream();
+    const stderr = captureStream();
+    const code = await executeOcVaultCli(argv, {
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      env,
+      homeDir: createTempDir(),
+      fetcher: api.fetcher,
+      stdin: Readable.from([stdinText]),
+    });
+    const out = stdout.read();
+    const err = stderr.read();
+    for (const text of [out, err]) {
+      expect(text).not.toContain(SECRET);
+      expect(text).not.toContain(HINT);
+    }
+    return { code, out, err };
+  }
+
+  it("sends --expires, --provider and --rotation-url with put", async () => {
+    const api = mockApi();
+    const result = await run(
+      [
+        "put",
+        "personal/billing/STRIPE_KEY",
+        "--expires",
+        "2027-03-01",
+        "--provider=stripe",
+        "--rotation-url",
+        "https://dashboard.stripe.com/apikeys",
+      ],
+      api,
+      SECRET,
+    );
+    expect(result.code).toBe(0);
+    const put = api.calls.find((call) => call.method === "PUT");
+    expect(JSON.parse(put?.body ?? "{}")).toEqual({
+      scope: "personal",
+      folder: "billing",
+      name: "STRIPE_KEY",
+      value: SECRET,
+      expires_at: "2027-03-01",
+      provider: "stripe",
+      rotation_url: "https://dashboard.stripe.com/apikeys",
+    });
+  });
+
+  it("rejects a bad --expires or a non-https --rotation-url before any network call", () => {
+    expect(() => parseOcVaultArgs(["put", "personal/f/K", "--expires", "03/01/2027"])).toThrow(/YYYY-MM-DD/);
+    expect(() => parseOcVaultArgs(["put", "personal/f/K", "--rotation-url", "http://x.test"])).toThrow(/https/);
+    expect(() => parseOcVaultArgs(["meta", "personal/f/K"])).toThrow(/at least one/);
+    expect(() => parseOcVaultArgs(["expiring", "--days", "-1"])).toThrow(/whole number/);
+    expect(() => parseOcVaultArgs(["expiring", "--scope", "staging"])).toThrow(/personal/);
+  });
+
+  it("meta PATCHes metadata only, never a value, and 'none' clears a field", async () => {
+    const api = mockApi();
+    const result = await run(
+      ["meta", "work/apps/ts/GITHUB_PAT", "--expires", "2027-01-15", "--provider", "none", "--rotation-url", "none"],
+      api,
+    );
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("meta updated: work/apps/ts/GITHUB_PAT\n");
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0].method).toBe("PATCH");
+    expect(api.calls[0].url).toBe("https://vault.test/api/vault/keys/meta");
+    expect(JSON.parse(api.calls[0].body ?? "{}")).toEqual({
+      scope: "work",
+      folder: "apps/ts",
+      name: "GITHUB_PAT",
+      expires_at: "2027-01-15",
+      provider: null,
+      rotation_url: null,
+    });
+  });
+
+  it("expiring lists keys within --days soonest-first, including expired ones, with no hint", async () => {
+    const now = Date.now();
+    const inDays = (days: number) => new Date(now + days * 86_400_000).toISOString();
+    const api = mockApi([
+      { scope: "personal", folder: "a", name: "LATER", expires_at: inDays(20.5), key_provider: "github" },
+      { scope: "work", folder: "", name: "GONE", expires_at: inDays(-2.5) },
+      { scope: "personal", folder: "b", name: "SOON", expires_at: inDays(3.5), rotation_url: "https://x.test/r" },
+      { scope: "personal", folder: "c", name: "FAR", expires_at: inDays(90) },
+      { scope: "personal", folder: "d", name: "NONE" },
+    ]);
+    const json = await run(["expiring", "--days", "30", "--json"], api);
+    expect(json.code).toBe(0);
+    const parsed = JSON.parse(json.out) as { days: number; items: Array<Record<string, unknown>> };
+    expect(parsed.days).toBe(30);
+    expect(parsed.items.map((item) => [item.name, item.days_left])).toEqual([
+      ["GONE", -2],
+      ["SOON", 4],
+      ["LATER", 21],
+    ]);
+    expect(parsed.items[2]).toMatchObject({ provider: "github", rotation_url: null });
+    expect(parsed.items.every((item) => !("hint" in item))).toBe(true);
+    expect(api.calls[0].url).toBe("https://vault.test/api/vault/keys");
+
+    const table = await run(["expiring", "--days", "7", "--scope", "personal"], api);
+    expect(api.calls[1].url).toBe("https://vault.test/api/vault/keys?scope=personal");
+    expect(table.out).toContain("personal/b/SOON");
+    expect(table.out).not.toContain("LATER");
   });
 });

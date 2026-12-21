@@ -1075,7 +1075,10 @@
       "config": "Конфигурация",
       "optionalForServiceToken": "Необязательно для сервисного токена",
       "baseUrl": "Конечная точка",
-      "baseUrlOptional": "Пользовательский HTTPS-адрес (необязательно)"
+      "baseUrlOptional": "Пользовательский HTTPS-адрес (необязательно)",
+      "expires": "Срок действия (необязательно)",
+      "keyProvider": "Издатель (необязательно)",
+      "rotationUrl": "URL ротации (необязательно)"
     },
     "copy": "Копировать",
     "copied": "Скопировано",
@@ -1123,6 +1126,12 @@
     "biometricLastUsed": "Последнее использование: {{date}}",
     "biometricNeverUsed": "Не использовалось",
     "biometricUnsupported": "Этот браузер или не-HTTPS источник не поддерживает WebAuthn-ключи Touch ID / Face ID.",
-    "biometricRemoveAria": "Удалить биометрическое устройство {{label}}"
+    "biometricRemoveAria": "Удалить биометрическое устройство {{label}}",
+    "sortByExpiry": "Сортировать по сроку",
+    "expiry": {
+      "expired": "Истёк",
+      "daysLeft": "Осталось {{count}} дн.",
+      "expiresOn": "Истекает {{date}}"
+    }
   }
 }
