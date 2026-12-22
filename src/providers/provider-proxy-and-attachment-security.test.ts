@@ -2,6 +2,7 @@ import type { ExecutionContext } from "../core/types.ts";
 
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { setDefaultGuardedFetchDnsLookup } from "../core/guarded-fetch.ts";
+import { proxy as fuxinProxy } from "./fuxin/executors.ts";
 import { executors as smartHrExecutors, proxy as smartHrProxy } from "./smarthr/executors.ts";
 import { proxy as threatfoxProxy } from "./threatfox/executors.ts";
 import { proxy as urlhausProxy } from "./urlhaus/executors.ts";
@@ -22,6 +23,24 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   setDefaultGuardedFetchDnsLookup(null);
+});
+
+test("Fuxin proxy never sends the signed request to a host taken from the endpoint", async () => {
+  const fetcher = vi.fn(async () => Response.json({}));
+  vi.stubGlobal("fetch", fetcher);
+  const result = await fuxinProxy(
+    { method: "GET", endpoint: "/\t//example.com/x" },
+    {
+      getCredential: async () => ({
+        authType: "custom_credential",
+        values: { clientId: "client", secret: "secret" },
+        metadata: {},
+        profile: { accountId: "test", displayName: "Test", grantedScopes: [] },
+      }),
+    },
+  );
+  expect(result).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+  expect(fetcher).not.toHaveBeenCalled();
 });
 
 test("SmartHR proxy uses credential tenant routing and bearer authentication", async () => {

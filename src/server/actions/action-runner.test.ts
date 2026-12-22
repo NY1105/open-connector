@@ -342,6 +342,31 @@ describe("ActionRunner", () => {
     });
   });
 
+  it("keeps a completed result when the caller disconnects after the provider succeeded", async () => {
+    const runs = new MemoryRunLogStore();
+    const controller = new AbortController();
+    const runner = createRunner({
+      runs,
+      logger: createTestLogger().logger,
+      providerLoader: new TestProviderLoader(async () => {
+        // The provider has already performed the side effect when the client goes away.
+        controller.abort();
+        return { ok: true, output: { sent: true } };
+      }),
+    });
+
+    const run = await runner.run({
+      actionId: "example.echo",
+      input: {},
+      caller: "http",
+      policy: openPolicy,
+      signal: controller.signal,
+    });
+
+    expect(run?.result).toEqual({ ok: true, output: { sent: true } });
+    expect(runs.items[0]).toMatchObject({ ok: true });
+  });
+
   it("does not resolve a connection or load an executor for an already cancelled run", async () => {
     const runs = new MemoryRunLogStore();
     const providerLoader = new TestProviderLoader(async () => ({ ok: true, output: {} }));

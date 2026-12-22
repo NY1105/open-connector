@@ -732,6 +732,40 @@ describe("defineProviderProxy per-connection transport", () => {
     expect(new Headers(transport.mock.calls[0]![1]!.headers).has("authorization")).toBe(true);
   });
 
+  it("reports an upstream body that is not the JSON it claims to be as a provider failure", async () => {
+    const transport = jsonTransport(new Response("<html>oops", { headers: { "content-type": "application/json" } }));
+    const proxy = defineProviderProxy({
+      service: "test_service",
+      baseUrl: "https://api.example.com/",
+      auth: { type: "bearer" },
+      transport: async () => transport,
+    });
+
+    await expect(proxy({ method: "GET", endpoint: "/items" }, executionContext)).resolves.toMatchObject({
+      ok: false,
+      error: { code: "provider_error", message: "provider returned invalid JSON", details: { status: 502 } },
+    });
+  });
+
+  it("rejects an endpoint whose dot segment is split by a character the URL parser strips", async () => {
+    const transport = jsonTransport();
+    const proxy = defineProviderProxy({
+      service: "test_service",
+      baseUrl: "https://api.example.com/v1/",
+      auth: { type: "bearer" },
+      allowedEndpoint: providerProxyEndpointPrefixes("/items"),
+      transport: async () => transport,
+    });
+
+    for (const endpoint of ["/items/.\t./.\t./admin", "/items/.\n./admin", "/items/\r../admin"]) {
+      await expect(proxy({ method: "GET", endpoint }, executionContext)).resolves.toMatchObject({
+        ok: false,
+        error: { code: "invalid_input", message: "endpoint must not contain path traversal segments" },
+      });
+    }
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it("fills missing proxy headers while preserving caller headers and authentication", async () => {
     const transport = jsonTransport();
     const proxy = defineProviderProxy({

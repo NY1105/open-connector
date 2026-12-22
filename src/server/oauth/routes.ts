@@ -14,6 +14,7 @@ import type { Context } from "hono";
 
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { applyWellKnownRoutes } from "./as-metadata.ts";
 import { handleAuthorizeGet, handleAuthorizePost } from "./authorize-endpoint.ts";
 import { handleRegisterPost, RegistrationError } from "./register-endpoint.ts";
@@ -89,6 +90,7 @@ export class MemoryRateLimiter implements RateLimiter {
 
 const registerRate = { limit: 10, windowMs: 60_000 };
 const tokenRate = { limit: 60, windowMs: 60_000 };
+const oauthRequestMaxBytes = 64 * 1024;
 
 export function createOAuthRoutes(options: OAuthRoutesOptions): Hono {
   const app = new Hono();
@@ -103,6 +105,17 @@ export function createOAuthRoutes(options: OAuthRoutesOptions): Hono {
   };
 
   applyWellKnownRoutes(app, options.config);
+
+  // These endpoints read their body before they authenticate the caller, so an anonymous request
+  // must not be able to make the server buffer an arbitrarily large one.
+  app.use(
+    "/oauth/mcp/*",
+    bodyLimit({
+      maxSize: oauthRequestMaxBytes,
+      onError: (context) =>
+        context.json({ error: "invalid_request", error_description: "Request body is too large." }, 413),
+    }),
+  );
 
   app.get("/oauth/mcp/authorize", (context: Context) => handleAuthorizeGet(context, authorizeDeps));
   app.post("/oauth/mcp/authorize", (context: Context) => handleAuthorizePost(context, authorizeDeps));

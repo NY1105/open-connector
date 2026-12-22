@@ -125,6 +125,22 @@ describe("MemoryRateLimiter", () => {
   });
 });
 
+describe("request body limit", () => {
+  it.each(["token", "revoke", "register", "authorize"])(
+    "rejects an oversized %s body with 413 before reading it",
+    async (endpoint) => {
+      const { app } = await setup();
+      const response = await app.request(`${ISSUER}/oauth/mcp/${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", "origin": ISSUER },
+        body: `client_id=x&pad=${"A".repeat(128 * 1024)}`,
+      });
+      expect(response.status).toBe(413);
+      expect((await readJson(response)).error).toBe("invalid_request");
+    },
+  );
+});
+
 describe("consent origin check", () => {
   it("accepts the consent POST when the browser Origin is the issuer origin behind a proxy", async () => {
     const { app } = await setup();
