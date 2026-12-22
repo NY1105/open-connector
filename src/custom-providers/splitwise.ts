@@ -2,12 +2,15 @@ import type {
   ActionDefinition,
   CredentialValidationResult,
   CredentialValidators,
+  ExecutionContext,
   ProviderDefinition,
   ProviderExecutors,
   ProviderProxyExecutor,
+  ResolvedCredential,
+  TransitFileWriter,
 } from "../core/types.ts";
 import type { CustomProvider } from "../provider.ts";
-import type { ApiKeyProviderContext } from "../providers/provider-executors.ts";
+import type { ProviderRequestContext } from "../providers/provider-runtime.ts";
 
 import {
   compactObject,
@@ -20,7 +23,7 @@ import {
 } from "../core/cast.ts";
 import { s } from "../core/json-schema.ts";
 import { defineProviderAction } from "../core/provider-definition.ts";
-import { defineApiKeyProviderExecutors } from "../providers/provider-executors.ts";
+import { defineProviderExecutors } from "../providers/provider-executors.ts";
 import { defineProviderProxy } from "../providers/provider-proxy.ts";
 import {
   createProviderFetch,
@@ -40,7 +43,146 @@ import {
 
 const service = "splitwise";
 const requestLabel = "Splitwise";
-export const splitwiseApiBaseUrl = "https://secure.splitwise.com/api/v3.0";
+export const splitwiseWebOrigin = "https://secure.splitwise.com";
+export const splitwiseApiBaseUrl: string = `${splitwiseWebOrigin}/api/v3.0`;
+const splitwiseCsrfTtlMs = 15 * 60 * 1000;
+const splitwiseCsrfCacheMaxEntries = 64;
+
+type SplitwiseAuth = { mode: "api_key"; apiKey: string } | { mode: "session_cookie"; cookieHeader: string };
+
+interface SplitwiseProviderContext extends ProviderRequestContext {
+  auth: SplitwiseAuth;
+  transitFiles?: TransitFileWriter;
+}
+
+const splitwiseCsrfCache = new Map<string, { token: string; fetchedAt: number }>();
+
+/** Reset the in-memory CSRF token cache (primarily for tests). */
+export function clearSplitwiseCsrfCache(): void {
+  splitwiseCsrfCache.clear();
+}
+
+/**
+ * Normalize a user-supplied Splitwise web session cookie into a valid Cookie header.
+ * Accepts either a raw `_splitwise_session` value or a Cookie header containing `_splitwise_session=...`.
+ */
+export function normalizeSplitwiseSessionCookie(value: unknown): string {
+  const raw = requiredInputString(value, "sessionCookie");
+  if (/[\r\n]/u.test(raw)) {
+    throw providerInputError("sessionCookie must not contain newline characters.");
+  }
+  const stripped = raw.replace(/^cookie:\s*/iu, "").trim();
+  if (!stripped) {
+    throw providerInputError("sessionCookie is required.");
+  }
+  const sessionPair = stripped.match(/(?:^|;\s*)_splitwise_session=([^;\s]+)/u);
+  if (sessionPair) {
+    return stripped;
+  }
+  if (stripped.includes("=") || stripped.includes(";")) {
+    throw providerInputError(
+      "sessionCookie must be a raw _splitwise_session value or a Cookie header containing _splitwise_session=<value>.",
+    );
+  }
+  return `_splitwise_session=${stripped}`;
+}
+
+function resolveSplitwiseAuth(credential: ResolvedCredential | undefined): SplitwiseAuth {
+  if (!credential) {
+    throw new ProviderRequestError(
+      401,
+      "Missing Splitwise credentials. Connect with a Web Session Cookie (_splitwise_session) or Splitwise Pro API key.",
+    );
+  }
+  if (credential.authType === "api_key") {
+    const apiKey = credential.apiKey.trim();
+    if (!apiKey) {
+      throw new ProviderRequestError(401, "Splitwise API key is empty.");
+    }
+    return { mode: "api_key", apiKey };
+  }
+  if (credential.authType === "custom_credential") {
+    return {
+      mode: "session_cookie",
+      cookieHeader: normalizeSplitwiseSessionCookie(credential.values.sessionCookie),
+    };
+  }
+  throw new ProviderRequestError(
+    401,
+    `Unsupported Splitwise credential type "${credential.authType}". Use Web Session Cookie or API Key.`,
+  );
+}
+
+function extractSplitwiseCsrfToken(html: string): string | undefined {
+  const patterns = [
+    /<meta\s+[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["'][^>]*>/iu,
+    /<meta\s+[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["'][^>]*>/iu,
+  ];
+  for (const pattern of patterns) {
+    const match = html.match(pattern);
+    const token = match?.[1]?.trim();
+    if (token) return token;
+  }
+  return undefined;
+}
+
+async function fetchSplitwiseCsrfToken(
+  cookieHeader: string,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+  forceRefresh = false,
+): Promise<{ token: string; fromCache: boolean }> {
+  if (!forceRefresh) {
+    const cached = splitwiseCsrfCache.get(cookieHeader);
+    if (cached && Date.now() - cached.fetchedAt < splitwiseCsrfTtlMs) {
+      return { token: cached.token, fromCache: true };
+    }
+  }
+
+  const response = await fetcher(`${splitwiseWebOrigin}/`, {
+    method: "GET",
+    headers: {
+      "accept": "text/html,application/xhtml+xml",
+      "cookie": cookieHeader,
+      "user-agent": providerUserAgent,
+    },
+    signal,
+  });
+
+  if (response.status === 401 || response.status === 403 || response.url.includes("/login")) {
+    splitwiseCsrfCache.delete(cookieHeader);
+    throw new ProviderRequestError(
+      401,
+      "Splitwise session cookie is invalid or expired. Copy a fresh _splitwise_session cookie from secure.splitwise.com.",
+    );
+  }
+  if (!response.ok) {
+    throw new ProviderRequestError(response.status, `Failed to fetch Splitwise CSRF token (HTTP ${response.status}).`);
+  }
+
+  const html = await response.text();
+  if (/id=["']new_user_session["']|name=["']credentials\[identity\]["']/iu.test(html)) {
+    splitwiseCsrfCache.delete(cookieHeader);
+    throw new ProviderRequestError(
+      401,
+      "Splitwise session cookie is invalid or expired. Copy a fresh _splitwise_session cookie from secure.splitwise.com.",
+    );
+  }
+
+  const token = extractSplitwiseCsrfToken(html);
+  if (!token) {
+    throw providerResponseError("Splitwise dashboard HTML did not include a csrf-token meta tag.");
+  }
+
+  if (splitwiseCsrfCache.size >= splitwiseCsrfCacheMaxEntries) {
+    const oldestKey = splitwiseCsrfCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      splitwiseCsrfCache.delete(oldestKey);
+    }
+  }
+  splitwiseCsrfCache.set(cookieHeader, { token, fetchedAt: Date.now() });
+  return { token, fromCache: false };
+}
 
 interface SplitwiseRequestInput {
   path: string;
@@ -211,6 +353,19 @@ const deleteExpenseInputSchema = s.requiredObject("Input parameters for deleting
   id: expenseIdSchema,
 });
 
+const undeleteExpenseInputSchema = s.requiredObject("Input parameters for restoring a deleted Splitwise expense.", {
+  id: expenseIdSchema,
+});
+
+const getCommentsInputSchema = s.requiredObject("Input parameters for listing the comments on a Splitwise expense.", {
+  expense_id: expenseIdSchema,
+});
+
+const createCommentInputSchema = s.requiredObject("Input parameters for commenting on a Splitwise expense.", {
+  expense_id: expenseIdSchema,
+  content: s.nonEmptyString("Plain-text comment to post on the expense."),
+});
+
 const userOutputSchema = s.looseRequiredObject("Response envelope containing the authenticated Splitwise user.", {
   user: rawObjectSchema,
 });
@@ -239,6 +394,32 @@ const deleteExpenseOutputSchema = s.looseRequiredObject("Response envelope retur
   success: s.boolean("Whether Splitwise soft-deleted the expense."),
 });
 
+const undeleteExpenseOutputSchema = s.looseRequiredObject("Response envelope returned when restoring an expense.", {
+  success: s.boolean("Whether Splitwise restored the expense."),
+});
+
+const commentsOutputSchema = s.looseRequiredObject("Response envelope containing the comments on an expense.", {
+  comments: rawObjectArraySchema,
+});
+
+const commentOutputSchema = s.looseRequiredObject("Response envelope containing the created comment.", {
+  comment: rawObjectSchema,
+});
+
+const mainDataOutputSchema = s.looseObject(
+  "Bootstrap payload containing the authenticated user, groups, friends, expenses, notifications, and feature metadata.",
+);
+
+const currenciesOutputSchema = s.looseRequiredObject("Response envelope containing supported Splitwise currencies.", {
+  currencies: rawObjectArraySchema,
+});
+
+const categoriesOutputSchema = s.looseRequiredObject("Response envelope containing supported Splitwise categories.", {
+  categories: rawObjectArraySchema,
+});
+
+const exchangeRatesOutputSchema = s.looseObject("Response envelope containing Splitwise currency exchange rates.");
+
 const splitwiseActions: ActionDefinition[] = [
   defineProviderAction(service, {
     name: "get_current_user",
@@ -246,6 +427,14 @@ const splitwiseActions: ActionDefinition[] = [
     description: "Get the currently authenticated Splitwise user profile, ID, and default currency.",
     inputSchema: noInputSchema,
     outputSchema: userOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "get_main_data",
+    operationType: "read",
+    description:
+      "Bootstrap Splitwise dashboard state in a single call (user, groups, friends, recent expenses, notifications, and metadata).",
+    inputSchema: noInputSchema,
+    outputSchema: mainDataOutputSchema,
   }),
   defineProviderAction(service, {
     name: "get_groups",
@@ -284,6 +473,27 @@ const splitwiseActions: ActionDefinition[] = [
     outputSchema: expenseOutputSchema,
   }),
   defineProviderAction(service, {
+    name: "get_currencies",
+    operationType: "read",
+    description: "List all currency codes and symbols supported by Splitwise.",
+    inputSchema: noInputSchema,
+    outputSchema: currenciesOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "get_categories",
+    operationType: "read",
+    description: "List Splitwise expense categories and subcategories with their numeric IDs.",
+    inputSchema: noInputSchema,
+    outputSchema: categoriesOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "get_exchange_rates",
+    operationType: "read",
+    description: "Get current Splitwise currency exchange rates.",
+    inputSchema: noInputSchema,
+    outputSchema: exchangeRatesOutputSchema,
+  }),
+  defineProviderAction(service, {
     name: "create_expense",
     operationType: "write",
     description: "Create a new Splitwise expense with equal group splitting or explicit per-user paid/owed shares.",
@@ -304,21 +514,65 @@ const splitwiseActions: ActionDefinition[] = [
     inputSchema: deleteExpenseInputSchema,
     outputSchema: deleteExpenseOutputSchema,
   }),
+  defineProviderAction(service, {
+    name: "undelete_expense",
+    operationType: "write",
+    description: "Restore a previously deleted Splitwise expense by ID.",
+    inputSchema: undeleteExpenseInputSchema,
+    outputSchema: undeleteExpenseOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "get_comments",
+    operationType: "read",
+    description: "List the comments on a Splitwise expense, including system-generated change notes.",
+    inputSchema: getCommentsInputSchema,
+    outputSchema: commentsOutputSchema,
+  }),
+  defineProviderAction(service, {
+    name: "create_comment",
+    operationType: "write",
+    description: "Post a comment on a Splitwise expense, visible to everyone involved in it.",
+    inputSchema: createCommentInputSchema,
+    outputSchema: commentOutputSchema,
+  }),
 ];
 
 export const splitwiseDefinition: ProviderDefinition = {
   service,
   displayName: requestLabel,
-  description: "Read and manage Splitwise users, groups, friends, and shared expenses via the Splitwise REST v3.0 API.",
+  description:
+    "Read and manage Splitwise users, groups, friends, and shared expenses via Splitwise web session cookies (free accounts, auto-CSRF) or a Splitwise Pro API key.",
   categories: ["Finance", "Productivity"],
-  authTypes: ["api_key"],
+  authTypes: ["custom_credential", "api_key"],
   auth: [
     {
+      type: "custom_credential",
+      label: "Web Session Cookie (Free / No Pro Required)",
+      description:
+        "Authenticate with your browser `_splitwise_session` cookie from https://secure.splitwise.com. Works on free accounts without Splitwise Pro; CSRF tokens for writes are fetched automatically.",
+      fields: [
+        {
+          key: "sessionCookie",
+          label: "Session Cookie",
+          inputType: "password",
+          required: true,
+          secret: true,
+          placeholder: "_splitwise_session=...",
+          description:
+            "Paste either the raw `_splitwise_session` cookie value or the full Cookie header from secure.splitwise.com.",
+        },
+      ],
+      testAction: {
+        actionName: "get_current_user",
+        input: {},
+      },
+    },
+    {
       type: "api_key",
-      label: "API Key",
+      label: "API Key (Splitwise Pro)",
       placeholder: "Splitwise personal API key",
       description:
-        "A Splitwise personal API key sent in the Authorization Bearer header. Generate one under Your Apps on https://secure.splitwise.com/apps.",
+        "A Splitwise personal API key sent in the Authorization Bearer header. Requires an active Splitwise Pro subscription at https://secure.splitwise.com/apps.",
     },
   ],
   homepageUrl: "https://www.splitwise.com",
@@ -479,16 +733,21 @@ function assertSplitwisePayloadSucceeded(
       errors: record.errors ?? record.error,
     });
   }
-  if (options?.checkSuccessFlag && record.success === false) {
+  // Splitwise documents HTTP 200 as inconclusive here: only `success: true` means the change was applied.
+  if (options?.checkSuccessFlag && record.success !== true) {
     throw new ProviderRequestError(400, `${requestLabel} operation did not succeed`, {
-      success: false,
+      success: record.success,
       errors: record.errors,
     });
   }
   return record;
 }
 
-async function readSplitwiseError(response: Response, signal?: AbortSignal): Promise<ProviderRequestError> {
+async function readSplitwiseError(
+  response: Response,
+  signal?: AbortSignal,
+  authMode?: SplitwiseAuth["mode"],
+): Promise<ProviderRequestError> {
   const text = await readProviderErrorTextBody(response, `${requestLabel} error response`, signal);
   let parsed: Record<string, unknown> | undefined;
   try {
@@ -496,43 +755,91 @@ async function readSplitwiseError(response: Response, signal?: AbortSignal): Pro
   } catch {
     parsed = undefined;
   }
-  const message =
+  const baseMessage =
     optionalString(parsed?.error) ??
     extractSplitwiseErrorsMessage(parsed?.errors) ??
     (text.trim() || `${requestLabel} request failed with HTTP ${response.status}`);
+  const message =
+    authMode === "session_cookie" && response.status === 401
+      ? `${baseMessage} (Splitwise session cookie expired or invalid — update _splitwise_session in open-connector.)`
+      : baseMessage;
   const details = withRetryAfterSeconds(
     response,
     compactObject({
       status: response.status,
       error: parsed?.error,
       errors: parsed?.errors,
+      authMode,
     }),
   );
   return new ProviderRequestError(response.status, message, details);
 }
 
-function splitwiseRequest(input: SplitwiseRequestInput, context: ApiKeyProviderContext): Promise<unknown> {
+function splitwiseRequest(input: SplitwiseRequestInput, context: SplitwiseProviderContext): Promise<unknown> {
   return runProviderRequest({ signal: context.signal, label: requestLabel }, async (signal) => {
     const url = new URL(`${splitwiseApiBaseUrl}${input.path}`);
     if (input.query) {
       setSearchParams(url, input.query);
     }
-    const headers = new Headers({
-      "accept": "application/json",
-      "authorization": `Bearer ${context.apiKey}`,
-      "user-agent": providerUserAgent,
-    });
-    if (input.body !== undefined) {
-      headers.set("content-type", "application/json");
+    const method = input.method ?? "GET";
+    const serializedBody = input.body === undefined ? undefined : JSON.stringify(input.body);
+
+    const execute = async (forceRefreshCsrf: boolean): Promise<{ response: Response; usedCachedCsrf: boolean }> => {
+      const headers = new Headers({
+        "accept": "application/json",
+        "user-agent": providerUserAgent,
+      });
+      let usedCachedCsrf = false;
+
+      if (context.auth.mode === "api_key") {
+        headers.set("authorization", `Bearer ${context.auth.apiKey}`);
+      } else {
+        headers.set("cookie", context.auth.cookieHeader);
+        headers.set("x-requested-with", "XMLHttpRequest");
+        if (method !== "GET") {
+          const csrf = await fetchSplitwiseCsrfToken(
+            context.auth.cookieHeader,
+            context.fetcher,
+            signal,
+            forceRefreshCsrf,
+          );
+          usedCachedCsrf = csrf.fromCache;
+          headers.set("x-csrf-token", csrf.token);
+          headers.set("origin", splitwiseWebOrigin);
+          headers.set("referer", `${splitwiseWebOrigin}/`);
+        }
+      }
+
+      if (serializedBody !== undefined) {
+        headers.set("content-type", "application/json");
+      }
+
+      const response = await context.fetcher(url, {
+        method,
+        headers,
+        body: serializedBody,
+        signal,
+      });
+      return { response, usedCachedCsrf };
+    };
+
+    let { response, usedCachedCsrf } = await execute(false);
+    if (
+      context.auth.mode === "session_cookie" &&
+      method !== "GET" &&
+      usedCachedCsrf &&
+      (response.status === 403 || response.status === 422)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      splitwiseCsrfCache.delete(context.auth.cookieHeader);
+      ({ response } = await execute(true));
     }
-    const response = await context.fetcher(url, {
-      method: input.method ?? "GET",
-      headers,
-      body: input.body === undefined ? undefined : JSON.stringify(input.body),
-      signal,
-    });
+
     if (!response.ok) {
-      throw await readSplitwiseError(response, signal);
+      if (context.auth.mode === "session_cookie" && response.status === 401) {
+        splitwiseCsrfCache.delete(context.auth.cookieHeader);
+      }
+      throw await readSplitwiseError(response, signal, context.auth.mode);
     }
     return readProviderJsonBody(response, {
       emptyBody: {},
@@ -541,11 +848,27 @@ function splitwiseRequest(input: SplitwiseRequestInput, context: ApiKeyProviderC
   });
 }
 
-const splitwiseExecutors: ProviderExecutors = defineApiKeyProviderExecutors(
+const splitwiseExecutors: ProviderExecutors = defineProviderExecutors<SplitwiseProviderContext>({
   service,
-  {
+  skipDnsValidation: true,
+  async createContext(context: ExecutionContext, fetcher): Promise<SplitwiseProviderContext> {
+    const auth = resolveSplitwiseAuth(await context.getCredential(service));
+    const providerContext: SplitwiseProviderContext = {
+      auth,
+      fetcher,
+      signal: context.signal,
+    };
+    if (context.transitFiles) {
+      providerContext.transitFiles = context.transitFiles;
+    }
+    return providerContext;
+  },
+  handlers: {
     async get_current_user(_input, context) {
       return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_current_user" }, context));
+    },
+    async get_main_data(_input, context) {
+      return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_main_data" }, context));
     },
     async get_groups(_input, context) {
       return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_groups" }, context));
@@ -574,6 +897,15 @@ const splitwiseExecutors: ProviderExecutors = defineApiKeyProviderExecutors(
       const id = encodeNonDotPathSegment(requirePositiveId(input.id, "id"));
       return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: `/get_expense/${id}` }, context));
     },
+    async get_currencies(_input, context) {
+      return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_currencies" }, context));
+    },
+    async get_categories(_input, context) {
+      return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_categories" }, context));
+    },
+    async get_exchange_rates(_input, context) {
+      return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_exchange_rates" }, context));
+    },
     async create_expense(input, context) {
       const body = buildExpenseMutationBody(input, { requireCoreFields: true });
       return assertSplitwisePayloadSucceeded(
@@ -594,46 +926,95 @@ const splitwiseExecutors: ProviderExecutors = defineApiKeyProviderExecutors(
         { checkSuccessFlag: true },
       );
     },
+    async undelete_expense(input, context) {
+      const id = encodeNonDotPathSegment(requirePositiveId(input.id, "id"));
+      return assertSplitwisePayloadSucceeded(
+        await splitwiseRequest({ path: `/undelete_expense/${id}`, method: "POST" }, context),
+        { checkSuccessFlag: true },
+      );
+    },
+    async get_comments(input, context) {
+      const query = { expense_id: requirePositiveId(input.expense_id, "expense_id") };
+      return assertSplitwisePayloadSucceeded(await splitwiseRequest({ path: "/get_comments", query }, context));
+    },
+    async create_comment(input, context) {
+      const body = {
+        expense_id: Number(requirePositiveId(input.expense_id, "expense_id")),
+        content: requiredInputString(input.content, "content"),
+      };
+      return assertSplitwisePayloadSucceeded(
+        await splitwiseRequest({ path: "/create_comment", method: "POST", body }, context),
+      );
+    },
   },
-  { skipDnsValidation: true },
-);
+});
 
 const splitwiseProxy: ProviderProxyExecutor = defineProviderProxy({
   service,
   baseUrl: splitwiseApiBaseUrl,
-  auth: { type: "api_key_authorization", prefix: "Bearer " },
+  auth: { type: "none" },
   skipDnsValidation: true,
+  sensitiveHeaders: ["authorization", "cookie", "x-csrf-token"],
   defaultHeaders: { accept: "application/json" },
+  async customizeRequest({ context, method, headers, fetcher }) {
+    const auth = resolveSplitwiseAuth(await context.getCredential(service));
+    if (auth.mode === "api_key") {
+      headers.set("authorization", `Bearer ${auth.apiKey}`);
+      return;
+    }
+    headers.set("cookie", auth.cookieHeader);
+    headers.set("x-requested-with", "XMLHttpRequest");
+    const upperMethod = method.toUpperCase();
+    if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+      const { token } = await fetchSplitwiseCsrfToken(auth.cookieHeader, fetcher, context.signal);
+      headers.set("x-csrf-token", token);
+      headers.set("origin", splitwiseWebOrigin);
+      headers.set("referer", `${splitwiseWebOrigin}/`);
+    }
+  },
   readError: (response) => readSplitwiseError(response),
 });
 
+async function validateSplitwiseCredential(
+  auth: SplitwiseAuth,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<CredentialValidationResult> {
+  const guardedFetcher = createProviderFetch({ fetch: fetcher, skipDnsValidation: true });
+  const payload = assertSplitwisePayloadSucceeded(
+    await splitwiseRequest({ path: "/get_current_user" }, { auth, fetcher: guardedFetcher, signal }),
+  );
+  const user = requiredResponseRecord(payload.user, `${requestLabel} current user`);
+  const userId = optionalNumber(user.id) ?? optionalString(user.id);
+  if (userId === undefined) {
+    throw providerResponseError(`${requestLabel} get_current_user response is missing user.id`);
+  }
+  const nameParts = [optionalString(user.first_name), optionalString(user.last_name)].filter((part): part is string =>
+    Boolean(part),
+  );
+  const displayName = nameParts.join(" ") || optionalString(user.email) || `Splitwise User ${userId}`;
+  return {
+    profile: compactObject({
+      accountId: String(userId),
+      displayName,
+      email: optionalString(user.email),
+    }),
+    metadata: compactObject({
+      validationEndpoint: "/get_current_user",
+      defaultCurrency: optionalString(user.default_currency),
+      locale: optionalString(user.locale),
+      authMode: auth.mode === "session_cookie" ? "session_cookie" : undefined,
+    }),
+  };
+}
+
 const splitwiseCredentialValidators: CredentialValidators = {
   async apiKey(input, { fetcher, signal }): Promise<CredentialValidationResult> {
-    const guardedFetcher = createProviderFetch({ fetch: fetcher, skipDnsValidation: true });
-    const payload = assertSplitwisePayloadSucceeded(
-      await splitwiseRequest({ path: "/get_current_user" }, { apiKey: input.apiKey, fetcher: guardedFetcher, signal }),
-    );
-    const user = requiredResponseRecord(payload.user, `${requestLabel} current user`);
-    const userId = optionalNumber(user.id) ?? optionalString(user.id);
-    if (userId === undefined) {
-      throw providerResponseError(`${requestLabel} get_current_user response is missing user.id`);
-    }
-    const nameParts = [optionalString(user.first_name), optionalString(user.last_name)].filter((part): part is string =>
-      Boolean(part),
-    );
-    const displayName = nameParts.join(" ") || optionalString(user.email) || `Splitwise User ${userId}`;
-    return {
-      profile: compactObject({
-        accountId: String(userId),
-        displayName,
-        email: optionalString(user.email),
-      }),
-      metadata: compactObject({
-        validationEndpoint: "/get_current_user",
-        defaultCurrency: optionalString(user.default_currency),
-        locale: optionalString(user.locale),
-      }),
-    };
+    return validateSplitwiseCredential({ mode: "api_key", apiKey: input.apiKey }, fetcher, signal);
+  },
+  async customCredential(input, { fetcher, signal }): Promise<CredentialValidationResult> {
+    const cookieHeader = normalizeSplitwiseSessionCookie(input.values.sessionCookie);
+    return validateSplitwiseCredential({ mode: "session_cookie", cookieHeader }, fetcher, signal);
   },
 };
 

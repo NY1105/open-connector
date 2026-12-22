@@ -1,7 +1,13 @@
 import type { ExecutionContext, ResolvedCredential } from "../core/types.ts";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { splitwise, splitwiseApiBaseUrl } from "./splitwise.ts";
+import {
+  clearSplitwiseCsrfCache,
+  normalizeSplitwiseSessionCookie,
+  splitwise,
+  splitwiseApiBaseUrl,
+  splitwiseWebOrigin,
+} from "./splitwise.ts";
 
 function createApiKeyContext(apiKey = "sw-test-key"): ExecutionContext {
   const credential: ResolvedCredential = {
@@ -16,8 +22,21 @@ function createApiKeyContext(apiKey = "sw-test-key"): ExecutionContext {
   };
 }
 
+function createSessionCookieContext(sessionCookie = "abc123--iv--mac"): ExecutionContext {
+  const credential: ResolvedCredential = {
+    authType: "custom_credential",
+    values: { sessionCookie },
+    metadata: { authMode: "session_cookie" },
+    profile: { accountId: "1", displayName: "Test User", grantedScopes: [] },
+  };
+  return {
+    getCredential: async (service) => (service === "splitwise" ? credential : undefined),
+  };
+}
+
 describe("splitwise custom provider", () => {
   afterEach(() => {
+    clearSplitwiseCsrfCache();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -245,6 +264,83 @@ describe("splitwise custom provider", () => {
     });
   });
 
+  it("restores a deleted expense and only accepts an explicit success flag", async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ success: true }))
+      .mockResolvedValueOnce(Response.json({ success: false }))
+      .mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const undelete = mod.executors["splitwise.undelete_expense"]!;
+    const ctx = createApiKeyContext();
+
+    expect(await undelete({ id: 500 }, ctx)).toEqual({ ok: true, output: { success: true } });
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe(`${splitwiseApiBaseUrl}/undelete_expense/500`);
+    expect(init?.method).toBe("POST");
+
+    const failure = { ok: false, error: { code: "invalid_input", message: "Splitwise operation did not succeed" } };
+    expect(await undelete({ id: 500 }, ctx)).toMatchObject(failure);
+    expect(await undelete({ id: 500 }, ctx)).toMatchObject(failure);
+  });
+
+  it("lists comments for an expense by query parameter", async () => {
+    const comments = [{ id: 1, content: "Does this include tax?", comment_type: "User" }];
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ comments }));
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const result = await mod.executors["splitwise.get_comments"]!({ expense_id: 4193 }, createApiKeyContext());
+
+    expect(result).toEqual({ ok: true, output: { comments } });
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe(`${splitwiseApiBaseUrl}/get_comments?expense_id=4193`);
+    expect(init?.method).toBe("GET");
+  });
+
+  it("creates a comment with a session cookie and CSRF token", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input) =>
+      String(input) === `${splitwiseWebOrigin}/`
+        ? new Response('<meta name="csrf-token" content="comment-csrf" />')
+        : Response.json({ comment: { id: 42, content: "Paid!" } }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const result = await mod.executors["splitwise.create_comment"]!(
+      { expense_id: 5123, content: "Paid!" },
+      createSessionCookieContext("comment-cookie"),
+    );
+
+    expect(result).toEqual({ ok: true, output: { comment: { id: 42, content: "Paid!" } } });
+    const [url, init] = fetcher.mock.calls[1]!;
+    expect(String(url)).toBe(`${splitwiseApiBaseUrl}/create_comment`);
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("x-csrf-token")).toBe("comment-csrf");
+    expect(JSON.parse(String(init?.body))).toEqual({ expense_id: 5123, content: "Paid!" });
+  });
+
+  it("rejects invalid restore and comment input before calling Splitwise", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const ctx = createApiKeyContext();
+    const results = await Promise.all([
+      mod.executors["splitwise.undelete_expense"]!({ id: 0 }, ctx),
+      mod.executors["splitwise.get_comments"]!({}, ctx),
+      mod.executors["splitwise.create_comment"]!({ content: "Hi" }, ctx),
+      mod.executors["splitwise.create_comment"]!({ expense_id: 1, content: "  " }, ctx),
+    ]);
+
+    for (const result of results) {
+      expect(result).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it("maps HTTP 429 with Retry-After to rate_limited and forwards proxy calls with Bearer auth", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
@@ -281,5 +377,202 @@ describe("splitwise custom provider", () => {
     const [proxyUrl, proxyInit] = fetcher.mock.calls[1]!;
     expect(String(proxyUrl)).toBe(`${splitwiseApiBaseUrl}/get_categories`);
     expect(new Headers(proxyInit?.headers).get("authorization")).toBe("Bearer proxy-key");
+  });
+
+  it("normalizes raw _splitwise_session values and full Cookie headers safely", () => {
+    expect(normalizeSplitwiseSessionCookie("tok123--iv--mac")).toBe("_splitwise_session=tok123--iv--mac");
+    expect(normalizeSplitwiseSessionCookie("_splitwise_session=tok123--iv--mac")).toBe(
+      "_splitwise_session=tok123--iv--mac",
+    );
+    expect(normalizeSplitwiseSessionCookie("Cookie: swdid=xyz; _splitwise_session=tok123--iv--mac")).toBe(
+      "swdid=xyz; _splitwise_session=tok123--iv--mac",
+    );
+    expect(() => normalizeSplitwiseSessionCookie("other_cookie=abc")).toThrow("_splitwise_session");
+    expect(() => normalizeSplitwiseSessionCookie("tok\r\nX-Injected: 1")).toThrow("newline");
+  });
+
+  it("validates a session cookie via customCredential and marks authMode=session_cookie", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        user: {
+          id: 9001,
+          first_name: "Grace",
+          last_name: "Hopper",
+          email: "grace@example.com",
+          default_currency: "HKD",
+          locale: "en",
+        },
+      }),
+    );
+    const mod = await splitwise.load();
+    const result = await mod.credentialValidators!.customCredential!(
+      { values: { sessionCookie: "raw-session-token" } },
+      { fetcher },
+    );
+
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe(`${splitwiseApiBaseUrl}/get_current_user`);
+    const headers = new Headers(init?.headers);
+    expect(headers.get("cookie")).toBe("_splitwise_session=raw-session-token");
+    expect(headers.get("x-requested-with")).toBe("XMLHttpRequest");
+    expect(headers.get("authorization")).toBeNull();
+    expect(result).toEqual({
+      profile: {
+        accountId: "9001",
+        displayName: "Grace Hopper",
+        email: "grace@example.com",
+      },
+      metadata: {
+        validationEndpoint: "/get_current_user",
+        defaultCurrency: "HKD",
+        locale: "en",
+        authMode: "session_cookie",
+      },
+    });
+  });
+
+  it("executes get_main_data, get_currencies, get_categories, and get_exchange_rates with session cookie without CSRF fetch", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/get_main_data")) return Response.json({ user: { id: 1 }, groups: [], metadata: {} });
+      if (path.endsWith("/get_currencies")) return Response.json({ currencies: [{ currency_code: "HKD", unit: "$" }] });
+      if (path.endsWith("/get_categories")) return Response.json({ categories: [{ id: 1, name: "Utilities" }] });
+      if (path.endsWith("/get_exchange_rates")) return Response.json({ rates: { HKD: 7.8 } });
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const ctx = createSessionCookieContext("cookie-read-1");
+
+    expect(await mod.executors["splitwise.get_main_data"]!({}, ctx)).toEqual({
+      ok: true,
+      output: { user: { id: 1 }, groups: [], metadata: {} },
+    });
+    expect(await mod.executors["splitwise.get_currencies"]!({}, ctx)).toEqual({
+      ok: true,
+      output: { currencies: [{ currency_code: "HKD", unit: "$" }] },
+    });
+    expect(await mod.executors["splitwise.get_categories"]!({}, ctx)).toEqual({
+      ok: true,
+      output: { categories: [{ id: 1, name: "Utilities" }] },
+    });
+    expect(await mod.executors["splitwise.get_exchange_rates"]!({}, ctx)).toEqual({
+      ok: true,
+      output: { rates: { HKD: 7.8 } },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(new Headers(fetcher.mock.calls[0]![1]?.headers).get("cookie")).toBe("_splitwise_session=cookie-read-1");
+  });
+
+  it("auto-fetches and caches X-CSRF-Token for session-cookie POST writes, and retries once if cached token gets 403", async () => {
+    let csrfCounter = 0;
+    let createCalls = 0;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === `${splitwiseWebOrigin}/`) {
+        csrfCounter += 1;
+        return new Response(
+          `<html><head><meta name="csrf-token" content="csrf-token-${csrfCounter}" /></head></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      if (url === `${splitwiseApiBaseUrl}/create_expense`) {
+        createCalls += 1;
+        const token = new Headers(init?.headers).get("x-csrf-token");
+        // Second write rejects stale cached token with 403, then succeeds after refresh.
+        if (createCalls === 2 && token === "csrf-token-1") {
+          return Response.json(
+            { errors: { base: ["Invalid API Request: you do not have permission to perform that action"] } },
+            { status: 403 },
+          );
+        }
+        return Response.json({ expenses: [{ id: 700 + createCalls }], errors: {} });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const ctx = createSessionCookieContext("cookie-write-1");
+
+    // 1st POST: fetches CSRF #1, then posts expense.
+    const first = await mod.executors["splitwise.create_expense"]!(
+      { cost: "40.00", description: "Coffee", group_id: 10, split_equally: true },
+      ctx,
+    );
+    expect(first).toEqual({ ok: true, output: { expenses: [{ id: 701 }], errors: {} } });
+    expect(csrfCounter).toBe(1);
+
+    const firstPostHeaders = new Headers(fetcher.mock.calls[1]![1]?.headers);
+    expect(firstPostHeaders.get("cookie")).toBe("_splitwise_session=cookie-write-1");
+    expect(firstPostHeaders.get("x-csrf-token")).toBe("csrf-token-1");
+    expect(firstPostHeaders.get("origin")).toBe(splitwiseWebOrigin);
+    expect(firstPostHeaders.get("referer")).toBe(`${splitwiseWebOrigin}/`);
+
+    // 2nd POST: reuses cached CSRF #1 -> gets 403 -> auto-refreshes CSRF #2 -> retries and succeeds.
+    const second = await mod.executors["splitwise.create_expense"]!(
+      { cost: "55.00", description: "Ramen", group_id: 10, split_equally: true },
+      ctx,
+    );
+    expect(second).toEqual({ ok: true, output: { expenses: [{ id: 703 }], errors: {} } });
+    expect(csrfCounter).toBe(2);
+    expect(createCalls).toBe(3);
+  });
+
+  it("reports clear 401 session-expired guidance when Splitwise rejects a stale session cookie", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      Response.json({ error: "Invalid API Request: you are not logged in" }, { status: 401 }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const result = await mod.executors["splitwise.get_current_user"]!({}, createSessionCookieContext("expired-tok"));
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        code: "authorization_failed",
+        message: expect.stringContaining("session cookie expired or invalid"),
+      },
+    });
+  });
+
+  it("proxies session-cookie GET and POST requests with Cookie and auto-fetched X-CSRF-Token", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === `${splitwiseWebOrigin}/`) {
+        return new Response(`<html><head><meta content="proxy-csrf-99" name="csrf-token"></head></html>`, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (url === `${splitwiseApiBaseUrl}/get_main_data`) {
+        return Response.json({ user: { id: 1 }, groups: [] });
+      }
+      if (url === `${splitwiseApiBaseUrl}/create_comment`) {
+        return Response.json({ comment: { id: 42 } });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const mod = await splitwise.load();
+    const ctx = createSessionCookieContext("proxy-cookie-val");
+
+    const getRes = await mod.proxy!({ method: "GET", endpoint: "/get_main_data" }, ctx);
+    expect(getRes).toMatchObject({ ok: true, response: { status: 200, data: { user: { id: 1 }, groups: [] } } });
+    const getHeaders = new Headers(fetcher.mock.calls[0]![1]?.headers);
+    expect(getHeaders.get("cookie")).toBe("_splitwise_session=proxy-cookie-val");
+    expect(getHeaders.get("x-csrf-token")).toBeNull();
+
+    const postRes = await mod.proxy!(
+      { method: "POST", endpoint: "/create_comment", body: { expense_id: 1, content: "paid!" } },
+      ctx,
+    );
+    expect(postRes).toMatchObject({ ok: true, response: { status: 200, data: { comment: { id: 42 } } } });
+    const postHeaders = new Headers(fetcher.mock.calls[2]![1]?.headers);
+    expect(postHeaders.get("cookie")).toBe("_splitwise_session=proxy-cookie-val");
+    expect(postHeaders.get("x-csrf-token")).toBe("proxy-csrf-99");
   });
 });
