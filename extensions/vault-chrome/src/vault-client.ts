@@ -39,13 +39,9 @@ export async function listVaultKeys(options: VaultClientOptions): Promise<VaultL
       if (!response.ok) {
         return classifyHttpFailure(response);
       }
-      const payload = (await response.json()) as {
-        ok?: boolean;
-        data?: { output?: { keys?: unknown } };
-        output?: { keys?: unknown };
-      };
-      const rawKeys = payload.data?.output?.keys ?? payload.output?.keys;
-      return { ok: true, mode, keys: normalizeKeyList(rawKeys) };
+      // `/v1/actions/*` returns the action output directly as `data`.
+      const payload = (await response.json()) as { data?: { keys?: unknown } };
+      return { ok: true, mode, keys: normalizeKeyList(payload.data?.keys) };
     }
 
     const headers: Record<string, string> = {};
@@ -107,11 +103,8 @@ export async function revealVaultSecret(
       if (!response.ok) {
         return classifyHttpFailure(response);
       }
-      const payload = (await response.json()) as {
-        data?: { output?: VaultSecretValue };
-        output?: VaultSecretValue;
-      };
-      const secret = payload.data?.output ?? payload.output;
+      const payload = (await response.json()) as { data?: VaultSecretValue };
+      const secret = payload.data;
       if (!secret || typeof secret.value !== "string") {
         return { ok: false, code: "error", message: "Vault response missing secret value." };
       }

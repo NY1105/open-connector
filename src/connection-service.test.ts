@@ -1386,6 +1386,29 @@ describe("ConnectionService", () => {
       expect(refresher.refresh.mock.calls[1]?.[1]).toMatchObject({ refreshToken: "refresh-token-2" });
     });
 
+    it("uses the tokens another instance rotated after this one read the expired connection", async () => {
+      const store = new MemoryConnectionStore();
+      const refresher = createRotatingRefresher();
+      refresher.release();
+      const first = createService([oauthProvider], { store, oauthCredentials: refresher });
+      const second = createService([oauthProvider], { store, oauthCredentials: refresher });
+      await store.set("example", "default", expiredRotating);
+
+      // The second instance reads the expired row, then the first one finishes its refresh.
+      const get = store.get.bind(store);
+      vi.spyOn(store, "get").mockImplementationOnce(async (...args) => {
+        const stale = await get(...args);
+        await first.getCredential("example");
+        return stale;
+      });
+
+      await expect(second.getCredential("example")).resolves.toMatchObject({
+        accessToken: "fresh-token-2",
+        refreshToken: "refresh-token-2",
+      });
+      expect(refresher.refresh).toHaveBeenCalledOnce();
+    });
+
     it("spends the refresh token once for concurrent callers across a revision change", async () => {
       const store = new MemoryConnectionStore();
       const refresher = createRotatingRefresher();

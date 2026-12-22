@@ -34,10 +34,16 @@ export function formatDotEnvValue(value: string): string {
   if (bareEnvValuePattern.test(value)) {
     return value;
   }
+  // A backtick inside double quotes runs as a command when the file is sourced. Single quotes keep it
+  // literal for both a shell and a dotenv parser; the escape covers values single quotes cannot hold.
+  if (value.includes("`") && !/['\r\n]/u.test(value)) {
+    return `'${value}'`;
+  }
   const escaped = value
     .replaceAll("\\", "\\\\")
     .replaceAll('"', '\\"')
     .replaceAll("$", "\\$")
+    .replaceAll("`", "\\`")
     .replaceAll("\r", "\\r")
     .replaceAll("\n", "\\n")
     .replaceAll("\t", "\\t");

@@ -535,6 +535,13 @@ describe("hasPathTraversalSegment", () => {
     }
   });
 
+  it("rejects the tab, newline and carriage return a URL parser strips out of a path", () => {
+    // `new URL("/api/.\t./v3", base)` drops the tab and resolves the segment as `..`.
+    for (const path of ["/api/.\t./v3", "/api/.\n./v3", "/api/\r../v3", "/api/%2e\t%2e/v3", "/\t//example.com/x"]) {
+      expect(hasPathTraversalSegment(path), JSON.stringify(path)).toBe(true);
+    }
+  });
+
   it("rejects malformed percent encoding", () => {
     for (const path of ["/api/%zz/v1", "/api/v1%", "/api/%E0%A4%A"]) {
       expect(hasPathTraversalSegment(path), path).toBe(true);

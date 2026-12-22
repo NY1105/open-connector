@@ -1411,6 +1411,12 @@ export async function runWithVaultSecrets(options: RunWithVaultSecretsOptions): 
     if (value === undefined) {
       throw new OcVaultError(`Missing fetched secret for key '${formatBindingLabel(binding)}'.`);
     }
+    // `spawn` rejects such a value with an error that quotes it in full.
+    if (value.includes("\0")) {
+      throw new OcVaultError(
+        `Secret '${formatBindingLabel(binding)}' contains a null byte and cannot be passed as an environment variable.`,
+      );
+    }
     childEnv[binding.envVar] = value;
     redactorEntries.push({ keyName: formatBindingLabel(binding), value });
   }

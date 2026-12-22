@@ -159,6 +159,19 @@ export class CredentialResolver {
     if (this.disconnectingConnections.has(connection.id)) {
       throw new ConnectionError("connection_changed", "The connection is being disconnected.");
     }
+    // Another request or instance finished this refresh after the caller read the row: use its tokens
+    // instead of failing a healthy connection. A reconnect carries a new authorization and still throws.
+    if (
+      selected?.source !== "saas" &&
+      selected?.id === connection.id &&
+      selected.credential.authType === "oauth2" &&
+      selected.credential.refreshToken !== credential.refreshToken &&
+      selected.credential.metadata.oauthAuthorizationId === credential.metadata.oauthAuthorizationId &&
+      selected.credential.metadata.oauthReauthRequired !== true &&
+      !isOAuthCredentialExpired(selected.credential)
+    ) {
+      return selected.credential;
+    }
     if (
       selected?.source === "saas" ||
       selected?.id !== connection.id ||

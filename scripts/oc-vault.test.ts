@@ -338,6 +338,29 @@ describe("executeOcVaultCli end-to-end", () => {
     expect(errText).not.toContain(secretValue);
   });
 
+  it("refuses a value with a null byte without echoing it in the spawn error", async () => {
+    const secretValue = "oc_synthetic-abc\0def";
+    const stdout = captureStream();
+    const stderr = captureStream();
+    const code = await executeOcVaultCli(
+      ["run", "--scope", "personal", "--env", "TEST_TOKEN=demo/nul", "--", process.execPath, "-e", "0"],
+      {
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        env: { ...process.env, OC_VAULT_TOKEN: "oct_test_personal", OC_VAULT_ORIGIN: "https://vault.test" },
+        homeDir: createTempDir(),
+        fetcher: async () =>
+          Response.json({ ok: true, data: { name: "demo/nul", scope: "personal", value: secretValue } }),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(stderr.read()).toBe(
+      "oc-vault: Secret 'demo/nul' contains a null byte and cannot be passed as an environment variable.\n",
+    );
+    expect(stdout.read()).toBe("");
+  });
+
   it("reports 403 scope isolation errors clearly without running the child command", async () => {
     const stdout = captureStream();
     const stderr = captureStream();

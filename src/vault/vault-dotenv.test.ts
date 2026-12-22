@@ -18,6 +18,11 @@ describe("vault-dotenv", () => {
     expect(formatDotEnvValue("line1\nline2\r\nline3")).toBe('"line1\\nline2\\r\\nline3"');
   });
 
+  it("keeps a backtick literal so sourcing the file never runs it as a command", () => {
+    expect(formatDotEnvValue("pw `id`")).toBe("'pw `id`'");
+    expect(formatDotEnvValue("it's `id`")).toBe('"it\'s \\`id\\`"');
+  });
+
   it("formats entries and sanitizes non-POSIX key names", () => {
     expect(toDotEnvKeyName("DATABASE_URL")).toBe("DATABASE_URL");
     expect(toDotEnvKeyName("demo/api-key.1")).toBe("demo_api_key_1");

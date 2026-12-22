@@ -47,10 +47,15 @@ export function encodePathSegment(value: unknown): string {
  * `..%2F..%2Fv3` would otherwise reach upstreams that decode `%2F` before normalizing the
  * path. An encoded separator inside an ordinary segment, such as GitLab's
  * `projects/group%2Fproject`, still passes. Malformed percent encoding counts as traversal
- * because how an upstream decodes it is undefined.
+ * because how an upstream decodes it is undefined. So does a tab, newline or carriage return:
+ * the WHATWG URL parser strips them, which turns `.\t.` into `..` and `/\t/host` into `//host`
+ * after this check has run.
  */
 export function hasPathTraversalSegment(path: string): boolean {
   const pathname = path.split(/[?#]/u)[0]!;
+  if (/[\t\n\r]/u.test(pathname)) {
+    return true;
+  }
   for (const segment of pathname.split("/")) {
     let decoded: string;
     try {

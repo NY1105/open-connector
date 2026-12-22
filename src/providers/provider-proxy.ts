@@ -23,6 +23,7 @@ import {
   basicAuthorizationHeader,
   createProviderTimeout,
   isAbortLikeError,
+  providerResponseError,
   readProviderErrorTextBody,
   toProviderExecutionError,
 } from "./provider-runtime.ts";
@@ -254,11 +255,13 @@ export async function readProviderProxyResponse(
     }
   }
   if (normalizedContentType === "application/json" || normalizedContentType.endsWith("+json")) {
-    return {
-      status: response.status,
-      headers,
-      data: JSON.parse(new TextDecoder().decode(bytes)),
-    };
+    let data: unknown;
+    try {
+      data = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      throw providerResponseError("provider returned invalid JSON");
+    }
+    return { status: response.status, headers, data };
   }
   if (isTextProxyContentType(normalizedContentType)) {
     return {

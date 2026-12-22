@@ -364,19 +364,18 @@ describe("Vault API client auth & error classification", () => {
     mockFetch.mockResolvedValueOnce(
       Response.json({
         ok: true,
+        // `/v1/actions/*` returns the action output directly as `data`.
         data: {
-          output: {
-            keys: [
-              {
-                name: "OWNER_KEY",
-                scope: "personal",
-                folder: "finance/pft",
-                provider: "cloudflare_vault",
-                updated_at: "2026-12-18T00:00:00Z",
-                hint: "••••wzxw",
-              },
-            ],
-          },
+          keys: [
+            {
+              name: "OWNER_KEY",
+              scope: "personal",
+              folder: "finance/pft",
+              provider: "cloudflare_vault",
+              updated_at: "2026-12-18T00:00:00Z",
+              hint: "••••wzxw",
+            },
+          ],
         },
       }),
     );
@@ -396,15 +395,13 @@ describe("Vault API client auth & error classification", () => {
       Response.json({
         ok: true,
         data: {
-          output: {
-            name: "OWNER_KEY",
-            scope: "personal",
-            folder: "finance/pft",
-            value: "test-secret-value-123",
-            provider: "cloudflare_vault",
-            updated_at: "2026-12-18T00:00:00Z",
-            hint: "••••_123",
-          },
+          name: "OWNER_KEY",
+          scope: "personal",
+          folder: "finance/pft",
+          value: "test-secret-value-123",
+          provider: "cloudflare_vault",
+          updated_at: "2026-12-18T00:00:00Z",
+          hint: "••••_123",
         },
       }),
     );

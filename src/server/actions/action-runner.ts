@@ -206,7 +206,9 @@ export class ActionRunner {
             input.isAdmin,
           ),
         );
-        if (input.signal?.aborted) {
+        // A result that already succeeded stays: the provider performed the side effect, and reporting
+        // it as cancelled would make the audit log and any idempotent retry deny that it happened.
+        if (!result.ok && input.signal?.aborted) {
           result = cancelledExecutionResult();
         }
       } catch (error) {
