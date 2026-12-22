@@ -61,12 +61,29 @@ describe("custom Cloudflare Worker entry", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>(async (input) => {
+      vi.fn<typeof fetch>(async (input, init) => {
         const url = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        if (url.href === "https://secure.splitwise.com/") {
+          expect(headers.get("cookie")).toBe("_splitwise_session=worker-cookie-tok");
+          return new Response('<meta name="csrf-token" content="worker-csrf-42" />', {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
         if (url.href === "https://secure.splitwise.com/api/v3.0/get_current_user") {
           return Response.json({
             user: { id: 777, first_name: "Test", last_name: "User", default_currency: "HKD" },
           });
+        }
+        if (url.href === "https://secure.splitwise.com/api/v3.0/get_main_data") {
+          expect(headers.get("cookie")).toBe("_splitwise_session=worker-cookie-tok");
+          return Response.json({ user: { id: 777 }, groups: [{ id: 1, name: "Trip" }], metadata: {} });
+        }
+        if (url.href === "https://secure.splitwise.com/api/v3.0/create_expense") {
+          expect(headers.get("cookie")).toBe("_splitwise_session=worker-cookie-tok");
+          expect(headers.get("x-csrf-token")).toBe("worker-csrf-42");
+          return Response.json({ expenses: [{ id: 999, description: "Lunch" }], errors: {} });
         }
         if (url.origin + url.pathname === "https://secure.splitwise.com/api/v3.0/get_expenses") {
           return Response.json({
@@ -132,6 +149,9 @@ describe("custom Cloudflare Worker entry", () => {
           "splitwise.create_expense",
           "splitwise.update_expense",
           "splitwise.delete_expense",
+          "splitwise.undelete_expense",
+          "splitwise.get_comments",
+          "splitwise.create_comment",
         ]),
       );
 
@@ -276,6 +296,53 @@ describe("custom Cloudflare Worker entry", () => {
       expect((await qwenProxyTranscribe.json()).data).toMatchObject({
         status: 200,
         data: { text: "Lunch 68 dollars on HSBC" },
+      });
+
+      const swCookieConnect = await worker.fetch(
+        new Request(`${origin}/v1/connections/splitwise/connect/custom-credential`, {
+          method: "POST",
+          headers: {
+            "authorization": "Bearer test-admin-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            values: { sessionCookie: "worker-cookie-tok" },
+          }),
+        }),
+        env,
+        createExecutionContext(),
+      );
+      expect(swCookieConnect.status).toBe(200);
+
+      const appsAfterCookieRes = await request("/v1/apps");
+      const appsAfterCookie = (
+        (await appsAfterCookieRes.json()) as {
+          data: Array<{ alias: string; service: string }>;
+        }
+      ).data;
+      const swCookieAlias = appsAfterCookie.find((app) => app.service === "splitwise" && app.alias !== swAlias)!.alias;
+
+      const swMainData = await request(
+        "/v1/actions/splitwise.get_main_data",
+        { input: {} },
+        { "x-oo-connector-alias": swCookieAlias },
+      );
+      expect(swMainData.status).toBe(200);
+      expect((await swMainData.json()).data).toEqual({
+        user: { id: 777 },
+        groups: [{ id: 1, name: "Trip" }],
+        metadata: {},
+      });
+
+      const swCreated = await request(
+        "/v1/actions/splitwise.create_expense",
+        { input: { cost: "68.00", description: "Lunch", group_id: 1, split_equally: true } },
+        { "x-oo-connector-alias": swCookieAlias },
+      );
+      expect(swCreated.status).toBe(200);
+      expect((await swCreated.json()).data).toEqual({
+        expenses: [{ id: 999, description: "Lunch" }],
+        errors: {},
       });
     } finally {
       db.close();
