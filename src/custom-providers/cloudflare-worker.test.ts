@@ -1,6 +1,7 @@
 import type { AssetsBinding, R2BucketBinding, R2ObjectBinding } from "../server/cloudflare/cloudflare-bindings.ts";
 import type { CloudflareEnv } from "../server/cloudflare/cloudflare-env.ts";
 
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { provider as linearProvider } from "../providers/linear/definition.ts";
 import { SqliteD1Database } from "../server/storage/d1/test-database.ts";
@@ -346,6 +347,16 @@ describe("custom Cloudflare Worker entry", () => {
       });
     } finally {
       db.close();
+    }
+  });
+
+  it("is the entry every deploy path uses, so a deploy cannot drop the custom providers", () => {
+    const entry = "src/custom-providers/cloudflare-worker.ts";
+    const { scripts } = JSON.parse(readFileSync("package.json", "utf8")) as { scripts: Record<string, string> };
+    expect(scripts["deploy:cloudflare"]).toContain(`wrangler deploy ${entry} `);
+    expect(scripts["dev:cloudflare"]).toContain(`wrangler dev ${entry} `);
+    for (const template of ["wrangler.example.jsonc", "wrangler.deploy.example.jsonc"]) {
+      expect(readFileSync(template, "utf8")).toContain(`"main": "${entry}"`);
     }
   });
 });

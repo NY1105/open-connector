@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "open-connector",
-  "main": "src/server/cloudflare.ts",
+  "main": "src/custom-providers/cloudflare-worker.ts",
   "compatibility_date": "2026-07-02",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "cache": {

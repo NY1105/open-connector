@@ -98,7 +98,7 @@ npm run dev:cloudflare
 ```
 
 `npm run dev:cloudflare` generates the catalog, builds the Web Console, copies catalog assets, and
-runs `wrangler dev --config wrangler.local.jsonc`. The local Worker preview uses the same generated
+runs `wrangler dev src/custom-providers/cloudflare-worker.ts --config wrangler.local.jsonc`. The local Worker preview uses the same generated
 provider Action executor registry as the Node runtime.
 
 Check the local Worker and open the Web Console at `http://localhost:8787`:
@@ -143,7 +143,8 @@ npm run deploy:cloudflare
 ```
 
 `npm run deploy:cloudflare` generates the catalog, builds the Web Console, copies catalog assets,
-and runs `wrangler deploy --config wrangler.local.jsonc --minify`. The copied
+and runs `wrangler deploy src/custom-providers/cloudflare-worker.ts --config wrangler.local.jsonc --minify`. The
+explicit entry wins over `main` in a host's config, so a stale copy cannot drop the custom providers. The copied
 `wrangler.local.jsonc` already maps the built Web Console assets to the `ASSETS` binding used by
 the Worker. `--minify` matters on Workers beyond the upload size limit: a heap snapshot of the
 running isolate (taken through the `wrangler dev` inspector) shows the script source retained as one
@@ -294,7 +295,7 @@ import { createCloudflareWorker } from "./src/server/cloudflare.ts";
 export default createCloudflareWorker({ customProviders: [customCrm] });
 ```
 
-Point `main` in `wrangler.local.jsonc` at that file. `createCloudflareWorker()` with no options is the stock Worker.
+Point `main` in `wrangler.local.jsonc` and the entry in the `dev:cloudflare` and `deploy:cloudflare` scripts at that file. `createCloudflareWorker()` with no options is the stock Worker.
 Provider modules on Workers must not import Node built-ins. `createCloudflareWorker` throws when a definition is
 invalid or its `service` id is bundled, including the Node-only providers, or repeated.
 
