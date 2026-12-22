@@ -4,6 +4,7 @@ import type { ApiKeyProviderContext } from "../provider-executors.ts";
 
 import {
   compactObject,
+  objectArray,
   optionalBoolean,
   optionalInteger,
   optionalRecord,
@@ -12,7 +13,7 @@ import {
   requiredString,
 } from "../../core/cast.ts";
 import { encodePathSegment } from "../../core/request.ts";
-import { providerInputError, ProviderRequestError } from "../provider-runtime.ts";
+import { providerInputError, ProviderRequestError, requiredInputString } from "../provider-runtime.ts";
 
 export const dailybotApiBaseUrl = "https://api.dailybot.com";
 
@@ -147,7 +148,75 @@ export const dailybotActionHandlers: ProviderActionHandlers<"dailybot", Dailybot
       ),
     };
   },
+  async list_checkins(input, context) {
+    const payload = await dailybotRequest({
+      path: "/v1/checkins/",
+      method: "GET",
+      query: {
+        date: input.date,
+        include_summary: input.include_summary,
+        include_pending_users: input.include_pending_users,
+        search: input.search,
+        page: input.page,
+        page_size: input.page_size,
+      },
+      context,
+      phase: "execute",
+    });
+    const { count, results } = readListPayload(payload);
+    return { count, checkins: results };
+  },
+  async get_checkin(input, context) {
+    // The plain `/v1/checkins/{uuid}/` read omits the questions; only `/detail/` returns them.
+    return {
+      checkin: recordOrEmpty(
+        await dailybotRequest({ path: checkinPath(input, "detail"), method: "GET", context, phase: "execute" }),
+      ),
+    };
+  },
+  async list_checkin_responses(input, context) {
+    const payload = await dailybotRequest({
+      path: checkinPath(input, "responses"),
+      method: "GET",
+      query: {
+        start_date: input.start_date,
+        end_date: input.end_date,
+        user: input.user_uuid,
+        search: input.search,
+        page: input.page,
+        page_size: input.page_size,
+      },
+      context,
+      phase: "execute",
+    });
+    const { count, results } = readListPayload(payload);
+    return { count, responses: results };
+  },
+  async submit_checkin_response(input, context) {
+    // Body shape follows the official CLI client (DailybotHQ/cli, `complete_checkin`);
+    // the public API reference documents the endpoint without its body.
+    const responses = objectArray(input.responses, "responses", providerInputError);
+    return {
+      response: recordOrEmpty(
+        await dailybotRequest({
+          path: checkinPath(input, "responses"),
+          method: "POST",
+          body: compactObject({
+            responses,
+            last_question_index: Math.max(...responses.map((answer) => Number(answer.index))),
+            response_date: optionalString(input.response_date),
+          }),
+          context,
+          phase: "execute",
+        }),
+      ),
+    };
+  },
 };
+
+function checkinPath(input: Record<string, unknown>, resource: "detail" | "responses"): string {
+  return `/v1/checkins/${encodePathSegment(requiredInputString(input.checkin_uuid, "checkin_uuid"))}/${resource}/`;
+}
 
 export async function validateDailybotCredential(
   apiKey: string,
