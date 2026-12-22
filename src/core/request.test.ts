@@ -542,6 +542,14 @@ describe("hasPathTraversalSegment", () => {
     }
   });
 
+  it("rejects the control characters and trailing spaces a URL parser strips from the end of a path", () => {
+    // `new URL("./items/..\u0000", base)` drops the trailing NUL and resolves the segment as `..`.
+    for (const path of ["/items/..\u0000", "/items/..\u001f", "/items/%2e%2e\u0001", "/items/.. ", "/items/..\u007f"]) {
+      expect(hasPathTraversalSegment(path), JSON.stringify(path)).toBe(true);
+    }
+    expect(hasPathTraversalSegment("/items/a b/.. x")).toBe(false);
+  });
+
   it("rejects malformed percent encoding", () => {
     for (const path of ["/api/%zz/v1", "/api/v1%", "/api/%E0%A4%A"]) {
       expect(hasPathTraversalSegment(path), path).toBe(true);
