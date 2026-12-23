@@ -2,7 +2,7 @@ import type { ChromeStorageArea } from "./chrome-types.ts";
 import type { VaultKeyMetadata } from "./types.ts";
 
 import { describe, expect, it, vi } from "vitest";
-import { injectedFillTargetField, injectedInspectTargetField } from "./dom-filler.ts";
+import { injectedFillFields } from "./dom-filler.ts";
 import {
   DEFAULT_ALLOWED_DOMAINS,
   matchAllowedDomain,
@@ -11,6 +11,7 @@ import {
   parseTabLocation,
   sanitizeAllowedDomains,
 } from "./domains.ts";
+import { buildCredentialGroups } from "./groups.ts";
 import { extractHostTokens, rankVaultKeys } from "./ranking.ts";
 import {
   clearSessionToken,
@@ -100,6 +101,43 @@ describe("domain allowlist & URL parsing", () => {
     expect(matchAllowedDomain("localhost", custom)).toBe("localhost");
     expect(matchAllowedDomain("mba.tailnet.ts.net", custom)).toBe("*.ts.net");
     expect(matchAllowedDomain("github.com", custom)).toBeNull();
+  });
+
+  it.each([
+    ["github.com", "*.github.com"],
+    ["www.github.com", "*.github.com"],
+    ["gitlab.com", "*.gitlab.com"],
+    ["linear.app", "*.linear.app"],
+    ["supabase.com", "*.supabase.com"],
+    ["vercel.com", "*.vercel.com"],
+    ["www.stripe.com", "stripe.com"],
+    ["dashboard.stripe.com", "dashboard.stripe.com"],
+    ["console.cloud.google.com", "console.cloud.google.com"],
+  ])("allows the known site %s by default", (host, rule) => {
+    expect(matchAllowedDomain(host, DEFAULT_ALLOWED_DOMAINS)).toBe(rule);
+  });
+
+  it.each([
+    "notgithub.com",
+    "github.com.evil.com",
+    "evil-stripe.com",
+    "stripe.com.evil.com",
+    "dashboard-stripe.com",
+    "github.io",
+    "attacker.vercel.app",
+    "attacker.supabase.co",
+    "sites.google.com",
+    "buy.stripe.com",
+    "wwwstripe.com",
+    "xn--gthub-n4a.com",
+  ])("never allows the lookalike or user-content host %s", (host) => {
+    expect(matchAllowedDomain(host, DEFAULT_ALLOWED_DOMAINS)).toBeNull();
+  });
+
+  it("treats www and apex as the same site for exact rules only", () => {
+    expect(matchAllowedDomain("www.example.com", ["example.com"])).toBe("example.com");
+    expect(matchAllowedDomain("example.com", ["www.example.com"])).toBe("www.example.com");
+    expect(matchAllowedDomain("login.example.com", ["example.com"])).toBeNull();
   });
 
   it("allows https tabs and loopback http only; rejects public http and browser schemes", () => {
@@ -251,6 +289,28 @@ describe("subdomain-to-Vault-folder ranking", () => {
     expect(searched.map((entry) => entry.item.name)).toEqual(["CREATE_TOKEN"]);
   });
 
+  it.each([
+    ["dashboard.stripe.com", "STRIPE_LIVE_API_KEY"],
+    ["www.github.com", "GITHUB_PAT"],
+    ["gitlab.com", "GITLAB_TOKEN"],
+    ["console.cloud.google.com", "GOOGLE_PLACES_API_KEY"],
+    ["console.neon.tech", "ACCESS_TOKEN"],
+    ["www.acme-billing.io", "PORTAL_CODE"],
+  ])("matches only the keys that belong to %s", (hostname, expected) => {
+    const base = { scope: "personal", provider: "cloudflare_vault", updated_at: "", hint: "••••" } as const;
+    const keys: VaultKeyMetadata[] = [
+      { ...base, folder: "cli/stripe", name: "STRIPE_LIVE_API_KEY" },
+      { ...base, folder: "dev/github", name: "GITHUB_PAT" },
+      { ...base, folder: "cli/glab", name: "GITLAB_TOKEN" },
+      { ...base, folder: "cloud/aws", name: "AWS_SECRET_ACCESS_KEY" },
+      { ...base, folder: "cloud/neon", name: "ACCESS_TOKEN" },
+      { ...base, folder: "apps/eatwhat/local", name: "GOOGLE_PLACES_API_KEY" },
+      { ...base, folder: "misc", name: "PORTAL_CODE", rotation_url: "https://acme-billing.io/keys" },
+    ];
+    const matched = rankVaultKeys(keys, { hostname }).filter((entry) => entry.matched);
+    expect(matched.map((entry) => entry.item.name)).toEqual([expected]);
+  });
+
   it("extracts primary subdomain tokens with alias expansion", () => {
     const tokens = extractHostTokens("finance.nicholasyan.site");
     expect(tokens.primaryTokens).toContain("finance");
@@ -281,6 +341,7 @@ describe("zero-disk-secret storage guarantee", () => {
     expect(Object.keys(sync.data.get(SYNC_SETTINGS_KEY) as Record<string, unknown>).sort()).toEqual([
       "allowedDomains",
       "clipboardClearSeconds",
+      "knownDomainsSeeded",
       "pinnedByHost",
       "vaultOrigin",
     ]);
@@ -300,6 +361,21 @@ describe("zero-disk-secret storage guarantee", () => {
     const unpinned = await togglePinnedKey("kpi.nicholasyan.site", keyId, backend);
     expect(unpinned.pinnedByHost["kpi.nicholasyan.site"]).toBeUndefined();
     expect((await loadSettings(backend)).allowedDomains).toEqual(["*.nicholasyan.site", "*.datax.io"]);
+  });
+});
+
+describe("known-domain seeding", () => {
+  it("adds known sites to settings saved by an older version, and lets the user remove them for good", async () => {
+    const sync = createMemoryStorageArea();
+    const backend = { sync: sync.area };
+    sync.data.set(SYNC_SETTINGS_KEY, { allowedDomains: ["*.nicholasyan.site", "crm.example.com"] });
+
+    const upgraded = await loadSettings(backend);
+    expect(upgraded.allowedDomains).toEqual(expect.arrayContaining(["crm.example.com", "*.github.com"]));
+
+    const withoutGithub = upgraded.allowedDomains.filter((pattern) => pattern !== "*.github.com");
+    await saveSettings({ allowedDomains: withoutGithub }, backend);
+    expect((await loadSettings(backend)).allowedDomains).toEqual(withoutGithub);
   });
 });
 
@@ -420,7 +496,10 @@ describe("Vault API client auth & error classification", () => {
   });
 });
 
-describe("DOM input detection and React-compatible filling", () => {
+describe("DOM input detection and filling", () => {
+  const origin = "https://kpi.nicholasyan.site";
+
+  /** Stand-in for a DOM input. Real layout, React, shadow DOM and iframes are covered by the e2e script. */
   class FakeElement {
     tagName: string;
     type: string;
@@ -429,32 +508,27 @@ describe("DOM input detection and React-compatible filling", () => {
     hidden = false;
     id = "";
     style: Record<string, string> = {};
-    attrs: Record<string, string> = {};
-    events: Event[] = [];
-    focused = false;
-    private _value = "";
-    _valueTracker = {
-      lastValue: "",
-      setValue(v: string) {
-        this.lastValue = v;
-      },
-    };
+    attrs: Record<string, string>;
+    events: string[] = [];
+    shadowRoot: FakeDocument | null = null;
+    contentDocument: FakeDocument | null = null;
     ownerDocument: FakeDocument;
+    private stored = "";
 
     constructor(doc: FakeDocument, tagName: string, attrs: Record<string, string> = {}) {
       this.ownerDocument = doc;
       this.tagName = tagName.toUpperCase();
       this.type = attrs.type ?? "text";
-      this.id = attrs.id ?? "";
       this.attrs = attrs;
+      doc.elements.push(this);
     }
 
     get value(): string {
-      return this._value;
+      return this.stored;
     }
 
     set value(next: string) {
-      this._value = next;
+      this.stored = next;
     }
 
     getAttribute(name: string): string | null {
@@ -462,16 +536,19 @@ describe("DOM input detection and React-compatible filling", () => {
     }
 
     getBoundingClientRect() {
-      return this.hidden ? { width: 0, height: 0 } : { width: 240, height: 36 };
+      return { width: 240, height: 36 };
+    }
+
+    getRootNode() {
+      return this.ownerDocument;
     }
 
     focus() {
-      this.focused = true;
       this.ownerDocument.activeElement = this;
     }
 
     dispatchEvent(event: Event): boolean {
-      this.events.push(event);
+      this.events.push(event.type);
       return true;
     }
 
@@ -483,60 +560,338 @@ describe("DOM input detection and React-compatible filling", () => {
   class FakeDocument {
     activeElement: FakeElement | null = null;
     elements: FakeElement[] = [];
+    location = { origin };
     defaultView = {
       getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
       HTMLInputElement: { prototype: FakeElement.prototype },
       HTMLTextAreaElement: { prototype: FakeElement.prototype },
-      InputEvent: undefined,
       setTimeout: () => 0,
     };
 
     querySelectorAll(): FakeElement[] {
       return this.elements;
     }
-
-    querySelector(): null {
-      return null;
-    }
   }
 
-  it("prefers focused input, falls back to password or token field, and dispatches input + change", () => {
+  const notFound = { found: false };
+  const inspect = (doc: FakeDocument) => injectedFillFields(null, doc as unknown as Document)[0] ?? notFound;
+  const fill = (doc: FakeDocument, name: string, value: string, expectedOrigin = origin) =>
+    injectedFillFields(
+      { origin: expectedOrigin, group: false, keys: [{ name, value }] },
+      doc as unknown as Document,
+    )[0] ?? notFound;
+  /** Fill a group where each value is `<name>-value`. Returns the names that found a field. */
+  const fillGroup = (doc: FakeDocument, names: string[], expectedOrigin = origin) =>
+    injectedFillFields(
+      { origin: expectedOrigin, group: true, keys: names.map((name) => ({ name, value: `${name}-value` })) },
+      doc as unknown as Document,
+    )
+      .map((match) => match.keyName)
+      .sort();
+  const input = (doc: FakeDocument, attrs: Record<string, string>) => new FakeElement(doc, "input", attrs);
+
+  function createLoginForm() {
+    const doc = new FakeDocument();
+    const email = new FakeElement(doc, "input", { type: "email", name: "email", placeholder: "Email" });
+    const password = new FakeElement(doc, "input", { type: "password", name: "password", placeholder: "Password" });
+    return { doc, email, password };
+  }
+
+  it("fills the visible password field over a focused search box, and dispatches the events forms listen to", () => {
     const doc = new FakeDocument();
     const searchBox = new FakeElement(doc, "input", { type: "text", name: "q", placeholder: "Search" });
     const hiddenToken = new FakeElement(doc, "input", { type: "password", name: "hidden_pass" });
     hiddenToken.hidden = true;
-    const tokenInput = new FakeElement(doc, "input", {
-      type: "password",
-      name: "kpi_token",
-      placeholder: "KPI Wall Token",
-    });
-    doc.elements = [searchBox, hiddenToken, tokenInput];
+    const tokenInput = new FakeElement(doc, "input", { type: "password", placeholder: "KPI Wall Token" });
 
-    const inspected = injectedInspectTargetField(doc as unknown as Document);
-    expect(inspected).toEqual({
-      found: true,
-      label: "KPI Wall Token",
-      inputType: "password",
-      isFocused: false,
-    });
-
-    const filled = injectedFillTargetField("fake-kpi-secret-999", doc as unknown as Document);
-    expect(filled).toEqual({
-      ok: true,
-      fieldLabel: "KPI Wall Token",
-      inputType: "password",
-    });
+    const expected = { found: true, label: "KPI Wall Token", inputType: "password", isFocused: false };
+    expect(inspect(doc)).toMatchObject(expected);
+    expect(tokenInput.value).toBe("");
+    expect(fill(doc, "KPI_WALL_TOKEN", "fake-kpi-secret-999")).toMatchObject(expected);
     expect(tokenInput.value).toBe("fake-kpi-secret-999");
-    expect(tokenInput.focused).toBe(true);
-    expect(tokenInput.events.map((e) => e.type)).toEqual(["input", "change"]);
+    expect(hiddenToken.value).toBe("");
+    expect(tokenInput.events).toEqual(["input", "change", "blur", "focusout"]);
 
-    // When another input is explicitly focused, fill respects the focused field.
     searchBox.focus();
-    const inspectedFocused = injectedInspectTargetField(doc as unknown as Document);
-    expect(inspectedFocused.isFocused).toBe(true);
-    expect(inspectedFocused.label).toBe("Search");
-    const filledFocused = injectedFillTargetField("focused-val-123", doc as unknown as Document);
-    expect(filledFocused.ok).toBe(true);
-    expect(searchBox.value).toBe("focused-val-123");
+    expect(inspect(doc)).toMatchObject({ label: "KPI Wall Token", isFocused: false });
+    fill(doc, "KPI_WALL_TOKEN", "second-fill");
+    expect([searchBox.value, tokenInput.value]).toEqual(["", "second-fill"]);
+  });
+
+  it("fills a multi-field login in either order, whatever has focus", () => {
+    const { doc, email, password } = createLoginForm();
+    email.focus();
+    fill(doc, "OWNER_PASSWORD", "fake-pass");
+    expect([email.value, password.value]).toEqual(["", "fake-pass"]);
+
+    // The password field has focus now. The email key must still go to the email field.
+    fill(doc, "OWNER_EMAIL", "me@example.com");
+    expect([email.value, password.value]).toEqual(["me@example.com", "fake-pass"]);
+  });
+
+  it("refuses to put a secret into the email step of a multi-step login, or an email into a password box", () => {
+    const step1 = new FakeDocument();
+    const email = new FakeElement(step1, "input", { type: "text", autocomplete: "username" });
+    email.focus();
+    expect(fill(step1, "OWNER_PASSWORD", "fake-pass").found).toBe(false);
+    expect(email.value).toBe("");
+    expect(fill(step1, "OWNER_EMAIL", "me@example.com").found).toBe(true);
+
+    const step2 = new FakeDocument();
+    const password = new FakeElement(step2, "input", { type: "password" });
+    expect(fill(step2, "OWNER_EMAIL", "me@example.com").found).toBe(false);
+    expect(password.value).toBe("");
+  });
+
+  it("reaches open shadow roots and same-origin iframes, and skips a cross-origin iframe", () => {
+    for (const property of ["shadowRoot", "contentDocument"] as const) {
+      const doc = new FakeDocument();
+      const inner = new FakeDocument();
+      const token = new FakeElement(inner, "input", { type: "password" });
+      new FakeElement(doc, "div")[property] = inner;
+      expect(fill(doc, "API_KEY", "fake-inner").found).toBe(true);
+      expect(token.value).toBe("fake-inner");
+    }
+
+    const crossOrigin = new FakeDocument();
+    new FakeElement(crossOrigin, "iframe");
+    expect(fill(crossOrigin, "API_KEY", "fake-inner").found).toBe(false);
+  });
+
+  it("writes nothing when the page moved to another origin after the reveal", () => {
+    const { doc, password } = createLoginForm();
+    expect(fill(doc, "OWNER_PASSWORD", "fake-pass", "https://github.com").found).toBe(false);
+    expect(password.value).toBe("");
+  });
+
+  const readableFields: [string, string, Record<string, string>][] = [
+    ["auth[username]", "input", { name: "auth[username]" }],
+    ["passport_username", "input", { name: "passport_username" }],
+    ["passportNumber", "input", { name: "passportNumber" }],
+    ["search type", "input", { type: "search", name: "q" }],
+    ["search text", "input", { name: "q", placeholder: "Search" }],
+    ["unlabelled text", "input", { name: "q" }],
+    ["comment", "textarea", { name: "comment", placeholder: "Comment on this login token" }],
+    ["Account", "input", { placeholder: "Account" }],
+    ["account_login", "input", { name: "account_login" }],
+    ["userEmail", "input", { name: "authUserEmail" }],
+    ["handle", "input", { name: "auth_handle" }],
+    ["one-time code", "input", { name: "otp", autocomplete: "one-time-code" }],
+    ["token name", "input", { placeholder: "Token name" }],
+  ];
+
+  it.each(readableFields)("never writes a password or token into a focused readable field: %s", (_, tag, attrs) => {
+    for (const keyName of [
+      "OWNER_PASSWORD",
+      "DB_PASSWD",
+      "SMTP_PWD",
+      "PASSWORD_OLD",
+      "adminPassword",
+      "API_KEY",
+      "GITHUB_PAT",
+    ]) {
+      const doc = new FakeDocument();
+      const readable = new FakeElement(doc, tag, attrs);
+      readable.focus();
+      expect(fill(doc, keyName, "fake-secret").found).toBe(false);
+      expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([]);
+
+      // With a password box next to it, the value goes there instead.
+      const password = input(doc, { type: "password" });
+      readable.focus();
+      expect(fill(doc, keyName, "fake-secret").found).toBe(true);
+      expect([readable.value, password.value]).toEqual(["", "fake-secret"]);
+    }
+  });
+
+  it("never writes a password into a readable field that asks for a password or a token", () => {
+    const doc = new FakeDocument();
+    const fields = [input(doc, { name: "password" }), input(doc, { name: "api_token" })];
+    for (const field of fields) {
+      field.focus();
+      expect(fill(doc, "OWNER_PASSWORD", "fake-secret").found).toBe(false);
+    }
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual([]);
+    expect(fields.map((el) => el.value)).toEqual(["", ""]);
+  });
+
+  it.each([
+    ["API_KEY", "input", { placeholder: "API key" }],
+    ["GITHUB_TOKEN", "input", { name: "user[auth_token]" }],
+    ["OPENROUTER_API_KEY", "input", { name: "accountApiKey" }],
+    ["STRIPE_SECRET_KEY", "textarea", { placeholder: "Paste your secret key" }],
+    ["SHOP_CODE", "input", { placeholder: "Shop code" }],
+  ] as [string, string, Record<string, string>][])(
+    "still fills %s into a field that asks for it",
+    (keyName, tag, attrs) => {
+      const doc = new FakeDocument();
+      const search = input(doc, { type: "search" });
+      const target = new FakeElement(doc, tag, attrs);
+      search.focus();
+      expect(fill(doc, keyName, "fake-key").found).toBe(true);
+      expect([search.value, target.value]).toEqual(["", "fake-key"]);
+    },
+  );
+
+  it.each([
+    ["TOKEN", "Token name"],
+    ["acme:TOKEN", "Token name"],
+    ["API_KEY", "API key name"],
+    ["API_KEY", "API key label"],
+    ["SECRET", "Secret name"],
+    ["SECRET", "Secret title"],
+    ["TOKEN", "Token identifier"],
+    ["ACCESS_KEY", "Access key ID"],
+  ])("never writes %s into the readable field %s", (keyName, label) => {
+    const doc = new FakeDocument();
+    const readable = input(doc, { placeholder: label });
+    readable.focus();
+    expect(fill(doc, keyName, "fake-secret").found).toBe(false);
+    expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([]);
+
+    const real = input(doc, { name: "api_key" });
+    expect(fill(doc, keyName, "fake-secret").found).toBe(true);
+    expect([readable.value, real.value]).toEqual(["", "fake-secret"]);
+    expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([keyName]);
+    expect([readable.value, real.value]).toEqual(["", `${keyName}-value`]);
+  });
+
+  it("fills ACCESS_KEY_ID into its own field, next to the secret key", () => {
+    for (const focusFirst of [true, false]) {
+      const doc = new FakeDocument();
+      const id = input(doc, { placeholder: "Access key ID" });
+      const secret = input(doc, { type: "password", placeholder: "Secret access key" });
+      if (focusFirst) id.focus();
+      fill(doc, "AWS_SECRET_ACCESS_KEY", "fake-secret");
+      fill(doc, "ACCESS_KEY_ID", "fake-id");
+      expect([id.value, secret.value]).toEqual(["fake-id", "fake-secret"]);
+    }
+  });
+
+  it("fills a plain `identifier` login step from a group", () => {
+    const doc = new FakeDocument();
+    const identifier = input(doc, { name: "identifier" });
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual(["OWNER_EMAIL"]);
+    expect(identifier.value).toBe("OWNER_EMAIL-value");
+  });
+
+  it("fills every field of a 2-key group at once, whatever has focus", () => {
+    const { doc, email, password } = createLoginForm();
+    password.focus();
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual(["OWNER_EMAIL", "OWNER_PASSWORD"]);
+    expect([email.value, password.value]).toEqual(["OWNER_EMAIL-value", "OWNER_PASSWORD-value"]);
+  });
+
+  it("fills a 4-key group by field meaning and leaves unrelated fields alone", () => {
+    const doc = new FakeDocument();
+    const search = input(doc, { type: "search", placeholder: "Search users by email" });
+    const org = input(doc, { name: "login_org", placeholder: "Organization" });
+    const user = input(doc, { name: "login_user" });
+    const password = input(doc, { type: "password", name: "password" });
+    const apiKey = input(doc, { type: "password", name: "api_key" });
+    const promo = input(doc, { name: "promo_code" });
+    fillGroup(doc, ["EMAIL", "PASSWORD", "ORG_SLUG", "API_KEY"]);
+    expect([org, user, password, apiKey, search, promo].map((el) => el.value)).toEqual([
+      "ORG_SLUG-value",
+      "EMAIL-value",
+      "PASSWORD-value",
+      "API_KEY-value",
+      "",
+      "",
+    ]);
+  });
+
+  it("fills only the visible step of a multi-step login, then the next one", () => {
+    const { doc, email, password } = createLoginForm();
+    const names = ["OWNER_EMAIL", "OWNER_PASSWORD"];
+    password.hidden = true;
+    expect(fillGroup(doc, names)).toEqual(["OWNER_EMAIL"]);
+    expect(password.value).toBe("");
+
+    email.hidden = true;
+    password.hidden = false;
+    expect(fillGroup(doc, names)).toEqual(["OWNER_PASSWORD"]);
+    expect([email.value, password.value]).toEqual(["OWNER_EMAIL-value", "OWNER_PASSWORD-value"]);
+  });
+
+  it("matches a group without values first, and writes nothing", () => {
+    const { doc, email, password } = createLoginForm();
+    const keys = [{ name: "OWNER_EMAIL" }, { name: "OWNER_PASSWORD" }];
+    expect(injectedFillFields({ origin, group: true, keys }, doc as unknown as Document)).toHaveLength(2);
+    expect([email, password].flatMap((el) => [el.value, ...el.events])).toEqual(["", ""]);
+  });
+
+  it("puts no group value into a neutral field, a code field, or a page on another origin", () => {
+    const doc = new FakeDocument();
+    const fields = [input(doc, { name: "q" }), input(doc, { name: "otp", autocomplete: "one-time-code" })];
+    fields[0].focus();
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD", "owner:--"])).toEqual([]);
+
+    const login = createLoginForm();
+    expect(fillGroup(login.doc, ["OWNER_EMAIL", "OWNER_PASSWORD"], "https://github.com")).toEqual([]);
+    expect([...fields, login.email, login.password].map((el) => el.value).join("")).toBe("");
+  });
+
+  it("puts an organization key into its own field, never into the password box", () => {
+    const { doc, password } = createLoginForm();
+    expect(fill(doc, "ORG_SLUG", "acme").found).toBe(false);
+    const org = input(doc, { name: "workspace" });
+    expect(fill(doc, "ORG_SLUG", "acme").found).toBe(true);
+    expect([org.value, password.value]).toEqual(["acme", ""]);
+  });
+});
+
+describe("credential groups", () => {
+  const key = (folder: string, name: string, scope: "personal" | "work" = "work"): VaultKeyMetadata => ({
+    folder,
+    name,
+    scope,
+    provider: "cloudflare_vault",
+    updated_at: "",
+    hint: "••••",
+  });
+  const summarize = (keys: VaultKeyMetadata[]) =>
+    buildCredentialGroups(keys).map((group) => [group.name, group.roles.join(" + ")]);
+
+  it("pairs sibling keys that share a prefix and leaves unrelated keys alone", () => {
+    const folder = "apps/crm/prod";
+    const names = [
+      "POSTGRES_PASSWORD",
+      "OWNER_PASSWORD",
+      "OWNER_EMAIL",
+      "GAMBI_API_KEY",
+      "DATABASE_URL",
+      "SUPABASE_URL",
+    ];
+    expect(summarize(names.map((name) => key(folder, name)))).toEqual([["OWNER", "Email + Password"]]);
+  });
+
+  it("builds groups of 3 or more, with or without a prefix", () => {
+    expect(
+      summarize([
+        ...["ORG_SLUG", "PASSWORD", "EMAIL", "API_KEY"].map((name) => key("apps/acme", name)),
+        ...["DEMO_ACCOUNT_ID", "DEMO_PASSWORD", "DEMO_USERNAME"].map((name) => key("apps/broker", name)),
+      ]),
+    ).toEqual([
+      ["apps/acme", "Email + Password + API key + Org slug"],
+      ["DEMO", "Account ID + Username + Password"],
+    ]);
+  });
+
+  it("groups any names under an explicit `group:` prefix", () => {
+    const names = ["owner:SHOP_CODE", "owner:PIN", "other:ONLY_ONE", "OWNER_EMAIL"];
+    expect(summarize(names.map((name) => key("apps/shop", name)))).toEqual([["owner", "Pin + Shop code"]]);
+  });
+
+  it("never groups across folders or scopes, nor secrets without an identity", () => {
+    expect(
+      summarize([
+        key("apps/a", "OWNER_EMAIL"),
+        key("apps/b", "OWNER_PASSWORD"),
+        key("apps/a", "OWNER_PASSWORD", "personal"),
+        key("apps/c", "ADMIN_PASSWORD"),
+        key("apps/c", "ADMIN_TOKEN"),
+      ]),
+    ).toEqual([]);
   });
 });

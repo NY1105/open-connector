@@ -11,6 +11,10 @@ export interface VaultKeyMetadata {
   updated_at: string;
   hint: string;
   description?: string;
+  /** Issuing service, such as `stripe`. */
+  key_provider?: string;
+  /** Page where the key is rotated. Its host is the item's stored domain. */
+  rotation_url?: string;
 }
 
 /** Stable identifier for a single `(scope, folder, name)` key entry. */
@@ -44,6 +48,8 @@ export interface ExtensionSettings {
   allowedDomains: string[];
   clipboardClearSeconds: number;
   pinnedByHost: Record<string, string>;
+  /** Set once the built-in domains were merged in, so removing one in Settings sticks. */
+  knownDomainsSeeded: boolean;
 }
 
 export type VaultAuthMode = "cookie" | "admin_bearer" | "runtime_bearer";
@@ -68,8 +74,10 @@ export interface PopupState {
   clipboardClearSeconds: number;
 }
 
-export interface FillKeyResult {
+export interface FillKeysResult {
   ok: boolean;
+  /** Keys that were written, with the label of the field each one went into. */
+  filled?: { name: string; fieldLabel: string }[];
   code?:
     | "domain_not_allowed"
     | "no_active_tab"
@@ -79,7 +87,6 @@ export interface FillKeyResult {
     | "permission_denied"
     | "error";
   message?: string;
-  fieldLabel?: string;
 }
 
 export interface CopyKeyResult {
@@ -98,7 +105,7 @@ export interface SettingsResponse {
 
 export type BackgroundRequest =
   | { type: "GET_POPUP_STATE"; tabId?: number }
-  | { type: "FILL_KEY"; tabId: number; hostname: string; key: VaultKeyIdentity }
+  | { type: "FILL_KEYS"; tabId: number; hostname: string; keys: VaultKeyIdentity[] }
   | { type: "COPY_KEY"; key: VaultKeyIdentity }
   | { type: "ADD_ALLOWED_DOMAIN"; pattern: string }
   | { type: "TOGGLE_PIN_KEY"; hostname: string; keyId: string }

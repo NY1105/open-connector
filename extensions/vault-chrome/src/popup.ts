@@ -1,5 +1,8 @@
-import type { BackgroundRequest, CopyKeyResult, FillKeyResult, PopupState, VaultKeyMetadata } from "./types.ts";
+import type { CredentialGroup } from "./groups.ts";
+import type { RankedVaultKey } from "./ranking.ts";
+import type { BackgroundRequest, CopyKeyResult, FillKeysResult, PopupState, VaultKeyMetadata } from "./types.ts";
 
+import { buildCredentialGroups, indexGroupsByKeyId } from "./groups.ts";
 import { rankVaultKeys } from "./ranking.ts";
 import { toVaultKeyId } from "./types.ts";
 
@@ -11,6 +14,7 @@ const optionsBtn = document.getElementById("options-btn") as HTMLButtonElement;
 
 let state: PopupState | null = null;
 let searchQuery = "";
+/** Key or credential group being filled or copied. */
 let busyKeyId: string | null = null;
 let copiedKeyId: string | null = null;
 let clipboardClearTimer: number | null = null;
@@ -118,13 +122,15 @@ function renderBlockedDomainState(hostname: string): void {
     subtitle: hostname,
     primaryLabel: `Add ${hostname}`,
     onPrimary: async () => {
+      // Save first: the permission prompt can take focus and close this popup before it resolves.
+      const saved = sendBackground({ type: "ADD_ALLOWED_DOMAIN", pattern: hostname });
       const originPattern = `https://${hostname}/*`;
       try {
         await chrome.permissions.request({ origins: [originPattern] });
       } catch {
         // Optional host permission grant is best-effort; activeTab still permits explicit fill.
       }
-      await sendBackground({ type: "ADD_ALLOWED_DOMAIN", pattern: hostname });
+      await saved;
       await loadState();
     },
     secondaryLabel: "Settings",
@@ -238,30 +244,66 @@ function renderKeyList(container: HTMLElement, currentState: PopupState): void {
     return;
   }
 
-  const isSearching = searchQuery.trim().length > 0;
-  if (isSearching) {
-    for (const entry of ranked) {
-      container.appendChild(createKeyRow(entry.item, entry.pinned, currentState));
-    }
+  const groupsByKeyId = indexGroupsByKeyId(buildCredentialGroups(currentState.keys));
+  const shown = new Set<CredentialGroup>();
+  /** One element per lone key, and one per group at the place of its best-ranked member. */
+  const createRows = (entries: RankedVaultKey[]): HTMLElement[] =>
+    entries.flatMap((entry) => {
+      const group = groupsByKeyId.get(entry.keyId);
+      if (!group) return [createKeyRow(entry.item, entry.pinned, currentState)];
+      if (shown.has(group)) return [];
+      shown.add(group);
+      return [createGroupCard(group, currentState)];
+    });
+
+  if (searchQuery.trim().length > 0) {
+    container.append(...createRows(ranked));
     return;
   }
 
-  const matched = ranked.filter((entry) => entry.matched);
-  const others = ranked.filter((entry) => !entry.matched);
-
+  const matched = createRows(ranked.filter((entry) => entry.matched));
+  const others = createRows(ranked.filter((entry) => !entry.matched));
   if (matched.length > 0) {
-    container.appendChild(createSectionHeading("Matched", matched.length));
-    for (const entry of matched) {
-      container.appendChild(createKeyRow(entry.item, entry.pinned, currentState));
-    }
+    container.append(createSectionHeading("Matched", matched.length), ...matched);
   }
-
   if (others.length > 0) {
-    container.appendChild(createSectionHeading(matched.length > 0 ? "All keys" : "Vault keys", others.length));
-    for (const entry of others) {
-      container.appendChild(createKeyRow(entry.item, entry.pinned, currentState));
-    }
+    container.append(createSectionHeading(matched.length > 0 ? "All keys" : "Vault keys", others.length), ...others);
   }
+}
+
+function createGroupCard(group: CredentialGroup, currentState: PopupState): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "group-card";
+  card.dataset.groupName = group.name;
+  card.setAttribute("role", "group");
+  card.setAttribute("aria-label", group.name);
+
+  const head = document.createElement("div");
+  head.className = "group-head";
+  const info = document.createElement("div");
+  info.className = "key-info";
+  const nameEl = document.createElement("div");
+  nameEl.className = "key-name";
+  nameEl.textContent = group.name;
+  nameEl.title = group.folder ? `${group.folder}/${group.name}` : group.name;
+  const rolesEl = document.createElement("div");
+  rolesEl.className = "group-roles";
+  rolesEl.textContent = group.roles.join(" + ");
+  info.append(nameEl, rolesEl);
+
+  const fillBtn = document.createElement("button");
+  fillBtn.type = "button";
+  fillBtn.className = "btn btn-primary btn-fill-group";
+  fillBtn.textContent = busyKeyId === group.id ? "…" : "Fill group";
+  fillBtn.disabled = busyKeyId !== null || currentState.tabId === null;
+  fillBtn.addEventListener("click", () => void handleFill(group.id, group.members));
+  head.append(info, fillBtn);
+
+  const rows = group.members.map((item) =>
+    createKeyRow(item, currentState.pinnedKeyId === toVaultKeyId(item), currentState),
+  );
+  card.append(head, ...rows);
+  return card;
 }
 
 function createSectionHeading(label: string, count: number): HTMLElement {
@@ -345,7 +387,7 @@ function createKeyRow(item: VaultKeyMetadata, pinned: boolean, currentState: Pop
   fillBtn.className = "btn btn-primary btn-fill";
   fillBtn.textContent = busyKeyId === keyId ? "…" : "Fill";
   fillBtn.disabled = busyKeyId !== null || currentState.tabId === null;
-  fillBtn.addEventListener("click", () => void handleFill(item));
+  fillBtn.addEventListener("click", () => void handleFill(keyId, [item]));
 
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
@@ -359,24 +401,25 @@ function createKeyRow(item: VaultKeyMetadata, pinned: boolean, currentState: Pop
   return row;
 }
 
-async function handleFill(item: VaultKeyMetadata): Promise<void> {
+async function handleFill(busyId: string, items: VaultKeyMetadata[]): Promise<void> {
   if (!state || state.tabId === null || !state.hostname) return;
-  const keyId = toVaultKeyId(item);
-  busyKeyId = keyId;
+  busyKeyId = busyId;
   clearToast();
   renderKeyListIfMounted();
 
   try {
-    const result = await sendBackground<FillKeyResult>({
-      type: "FILL_KEY",
+    const result = await sendBackground<FillKeysResult>({
+      type: "FILL_KEYS",
       tabId: state.tabId,
       hostname: state.hostname,
-      key: { scope: item.scope, folder: item.folder, name: item.name },
+      keys: items.map(({ scope, folder, name }) => ({ scope, folder, name })),
     });
 
     if (result.ok) {
-      const targetName = result.fieldLabel ? ` → ${result.fieldLabel}` : "";
-      showToast("ok", `Filled ${item.name}${targetName}`);
+      const filled = result.filled ?? [];
+      const names = filled.map(({ name }) => name).join(", ");
+      const detail = items.length > 1 ? ` · ${filled.length} of ${items.length}` : ` → ${filled[0]?.fieldLabel}`;
+      showToast("ok", `Filled ${names}${detail}`);
       return;
     }
 

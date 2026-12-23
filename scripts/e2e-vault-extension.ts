@@ -16,7 +16,12 @@ interface PlaywrightContext {
   serviceWorkers(): PlaywrightWorker[];
   waitForEvent(event: "serviceworker", options?: { timeout?: number }): Promise<PlaywrightWorker>;
   newPage(): Promise<PlaywrightPage>;
+  browser(): { newBrowserCDPSession(): Promise<PlaywrightCdpSession> } | null;
   close(): Promise<void>;
+}
+
+interface PlaywrightCdpSession {
+  send<T>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
 interface PlaywrightWorker {
@@ -52,6 +57,11 @@ interface PlaywrightLocator {
 const TEST_SECRET_VALUE = "ocv_e2e_synthetic_kpi_token_9f4b2c8e";
 const SESSION_COOKIE_NAME = "oomol_connect_admin_session";
 const SESSION_COOKIE_VALUE = "v1.e2e.mock.session.cookie";
+
+/** Key names whose words also appear in labels such as "Token name". */
+const SHORT_KEYS = ["TOKEN", "acme:TOKEN", "API_KEY", "SECRET", "ACCESS_KEY"];
+/** Non-default mock values. Every other key reveals `TEST_SECRET_VALUE`. */
+const TEST_USERNAME = "e2e-user@example.com";
 
 const args = process.argv.slice(2);
 const extensionDir = resolve(readArg(args, "--extension") ?? join(process.cwd(), "extensions/vault-chrome/dist"));
@@ -116,7 +126,43 @@ const mockKeys = [
     updated_at: "2026-12-17T06:49:46Z",
     hint: "••••o_8Y",
   },
+  ...[...SHORT_KEYS, "ACCESS_KEY_ID"].map((name) => ({
+    name,
+    scope: "personal",
+    folder: "misc",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
+  ...["LINEAR_EMAIL", "LINEAR_PASSWORD", "LINEAR_ORG_SLUG"].map((name) => ({
+    name,
+    scope: "work",
+    folder: "dev/linear",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
+  ...["GITHUB_USERNAME", "GITHUB_PASSWORD", "GITHUB_PAT"].map((name) => ({
+    name,
+    scope: "personal",
+    folder: "dev/github",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
+  {
+    name: "SUPABASE_ACCESS_TOKEN",
+    scope: "personal",
+    folder: "apps/eatwhat/prod",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  },
 ];
+
+/** Input events reported by the page inside the cross-origin iframe. Must stay empty. */
+const crossOriginInputs: string[] = [];
+const reactLoginScript = await bundleReactLogin();
 
 const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) => {
   const host = (req.headers.host ?? "").split(":")[0]?.toLowerCase() ?? "";
@@ -183,7 +229,7 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
               name: body.name ?? "KPI_WALL_TOKEN",
               scope: body.scope ?? "personal",
               folder: body.folder ?? "apps/kpi-wall",
-              value: TEST_SECRET_VALUE,
+              value: body.name === "GITHUB_USERNAME" ? TEST_USERNAME : TEST_SECRET_VALUE,
               provider: "cloudflare_vault",
               updated_at: "2026-12-18T12:38:38Z",
               hint: "••••2c8e",
@@ -198,6 +244,16 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
   if (host === "kpi.nicholasyan.site") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(renderMockKpiPage());
+    return;
+  }
+
+  if (url.pathname === "/leak") {
+    crossOriginInputs.push(url.search);
+  }
+  const sitePage = renderKnownSitePage(host, url.pathname + url.search);
+  if (sitePage) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(sitePage);
     return;
   }
 
@@ -234,7 +290,9 @@ try {
       `--load-extension=${extensionDir}`,
       "--ignore-certificate-errors",
       "--no-proxy-server",
-      "--host-resolver-rules=MAP *.nicholasyan.site 127.0.0.1, MAP nicholasyan.site 127.0.0.1, MAP example.com 127.0.0.1",
+      // Everything resolves to the mock server, so no real site is ever contacted.
+      "--host-resolver-rules=MAP * 127.0.0.1",
+      "--enable-unsafe-extension-debugging",
       "--no-first-run",
       "--no-default-browser-check",
       "--window-position=-2400,-2400",
@@ -395,6 +453,148 @@ try {
 
   await matchedPopup.close();
   await kpiPage.close();
+  requireBiometric = false;
+
+  // 6. Known third-party sites. The settings stored above predate the built-in domains, so this also proves
+  // the upgrade path. Access comes only from `activeTab`, through a real toolbar click.
+  const github = await openSite("www.github.com", "/login");
+  const keyNames = await github.popup.locator(".key-row .key-name").first().textContent();
+  assert(keyNames?.startsWith("GITHUB_"), `Expected a GitHub key ranked #1, got '${keyNames}'`);
+  await fillKey(github.popup, "GITHUB_PASSWORD", "ok");
+  let login = await readReactLogin(github.page);
+  assertEqual(login.username, "", "A password must not land in the autofocused username field");
+  assertEqual(login.password, TEST_SECRET_VALUE, "React password state must update");
+  await fillKey(github.popup, "GITHUB_USERNAME", "ok");
+  login = await readReactLogin(github.page);
+  assertEqual(login.username, TEST_USERNAME, "React username state must update");
+  assertEqual(login.password, TEST_SECRET_VALUE, "Password must survive the username fill");
+  assertEqual(login.touched, "password,username", "React onBlur must fire for both fields");
+  await github.close();
+  console.log("[e2e] PASS: real React login on a known site, both fields, wrong field focused");
+
+  // 7. Credential groups: one click fills every visible member.
+  const pair = await openSite("github.com", "/login");
+  const pairReveals = counters.revealCalls;
+  assertEqual(await pair.popup.locator('.group-card[data-group-name="GITHUB"] .key-row').count(), 2, "2-key group");
+  if (shotsDir) {
+    await capturePopupShot(pair.popup, join(shotsDir, "popup-group.png"));
+  }
+  await fillGroup(pair.popup, "GITHUB", "2 of 2");
+  login = await readReactLogin(pair.page);
+  assertEqual(login.username, TEST_USERNAME, "Group fill must set the username");
+  assertEqual(login.password, TEST_SECRET_VALUE, "Group fill must set the password");
+  assertEqual(counters.revealCalls, pairReveals + 2, "Group fill must reveal each member once");
+  if (shotsDir) {
+    await capturePopupShot(pair.popup, join(shotsDir, "popup-group-filled.png"));
+  }
+  await pair.close();
+
+  const triple = await openSite("linear.app", "/org-login");
+  await fillGroup(triple.popup, "LINEAR", "3 of 3");
+  assertEqual(
+    await readInputs(triple.page),
+    `org=${TEST_SECRET_VALUE}|email=${TEST_SECRET_VALUE}|password=${TEST_SECRET_VALUE}|coupon=`,
+    "3-key group must fill its 3 fields and leave the coupon field empty",
+  );
+  await triple.close();
+
+  const steps = await openSite("github.com", "/steps");
+  const stepReveals = counters.revealCalls;
+  await fillGroup(steps.popup, "GITHUB", "Filled GITHUB_USERNAME · 1 of 2");
+  assertEqual(counters.revealCalls, stepReveals + 1, "Step 1 must not reveal the password");
+  await steps.page.locator("#next").click();
+  await fillGroup(steps.popup, "GITHUB", "Filled GITHUB_PASSWORD · 1 of 2");
+  assertEqual(
+    await readInputs(steps.page),
+    `username=${TEST_USERNAME}|password=${TEST_SECRET_VALUE}`,
+    "Both steps must be filled",
+  );
+  await steps.close();
+  console.log("[e2e] PASS: credential groups fill 2 keys, 3 keys and a two-step login");
+
+  // 8. A password or token must never land in a readable field, even when that field has focus.
+  for (const withPassword of [false, true]) {
+    const site = await openSite("github.com", withPassword ? "/readable?password" : "/readable");
+    const names = await site.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>(".readable")].map((el) => el.id),
+    );
+    assertEqual(names.length, 6, "Readable fixture fields");
+    for (const id of names) {
+      await site.page.evaluate((fieldId: string) => document.getElementById(fieldId)!.focus(), id);
+      for (const keyName of ["GITHUB_PASSWORD", "GITHUB_PAT"]) {
+        await fillKey(site.popup, keyName, withPassword ? "ok" : "warn");
+        const values = await site.page.evaluate(() => ({
+          readable: [...document.querySelectorAll<HTMLInputElement>(".readable")].map((el) => el.value).join(""),
+          password: document.querySelector<HTMLInputElement>("[type=password]")?.value ?? "",
+        }));
+        assert(values.readable === "", `${keyName} leaked into a readable field while #${id} had focus`);
+        assertEqual(values.password, withPassword ? TEST_SECRET_VALUE : "", `${keyName} password box, #${id} focused`);
+        await site.page.evaluate(() => {
+          const box = document.querySelector<HTMLInputElement>("[type=password]");
+          if (box) box.value = "";
+        });
+      }
+    }
+    await site.close();
+  }
+  const consolePage = await openSite("github.com", "/console");
+  await fillKey(consolePage.popup, "GITHUB_PAT", "ok");
+  assertEqual(await readInputs(consolePage.page), `q=|token_name=|api_key=${TEST_SECRET_VALUE}`, "Console key field");
+  await consolePage.close();
+
+  for (const withSecretBox of [false, true]) {
+    const labels = await openSite("github.com", withSecretBox ? "/labels?secret" : "/labels");
+    for (const keyName of SHORT_KEYS) {
+      for (const index of [0, 1, 2, 3]) {
+        await labels.page.evaluate((i: number) => document.querySelectorAll("input")[i].focus(), index);
+        await fillKey(labels.popup, keyName, withSecretBox ? "ok" : "warn");
+        const readable = "token_name=|key_name=|secret_name=|access_key_id=";
+        assertEqual(
+          await readInputs(labels.page),
+          withSecretBox ? `${readable}|api_key=${TEST_SECRET_VALUE}` : readable,
+          `${keyName} with label field ${index} focused`,
+        );
+        await labels.page.evaluate(() => document.querySelectorAll("input").forEach((el) => (el.value = "")));
+      }
+    }
+    await fillKey(labels.popup, "ACCESS_KEY_ID", "ok");
+    assert(
+      (await readInputs(labels.page)).includes(`access_key_id=${TEST_SECRET_VALUE}`),
+      "ACCESS_KEY_ID must fill the Access key ID field",
+    );
+    await labels.close();
+  }
+  console.log("[e2e] PASS: secrets never enter readable fields, and a labelled console key field still fills");
+
+  for (const path of ["/shadow", "/iframe"]) {
+    const site = await openSite("supabase.com", path);
+    await fillKey(site.popup, "SUPABASE_ACCESS_TOKEN", "ok");
+    const value = await site.page.evaluate(() => {
+      const host = document.getElementById("host")!;
+      const root = host.shadowRoot ?? (host as HTMLIFrameElement).contentDocument!;
+      return root.querySelector("input")!.value;
+    });
+    assertEqual(value, TEST_SECRET_VALUE, `Expected a fill inside ${path}`);
+    await site.close();
+  }
+  console.log("[e2e] PASS: open shadow root and same-origin iframe filled");
+
+  const embedded = await openSite("supabase.com", "/cross-origin");
+  await fillKey(embedded.popup, "SUPABASE_ACCESS_TOKEN", "warn");
+  await embedded.close();
+  assertEqual(crossOriginInputs.join(""), "", "A cross-origin iframe must never receive a value");
+  console.log("[e2e] PASS: cross-origin iframe refused");
+
+  const revealsBeforeSpoofs = counters.revealCalls;
+  for (const host of ["notgithub.com", "github.com.evil.com", "evil-stripe.com"]) {
+    const spoof = await openSite(host, "/login", ".state-title");
+    const title = (await spoof.popup.locator(".state-title").textContent())?.trim();
+    assertEqual(title, "Domain not allowed", `${host} must be blocked`);
+    assertEqual(await spoof.popup.locator(".key-row").count(), 0, `${host} must render 0 keys`);
+    await spoof.close();
+  }
+  assertEqual(counters.revealCalls, revealsBeforeSpoofs, "Lookalike hosts must never trigger a reveal");
+  console.log("[e2e] PASS: lookalike domains blocked");
 
   assert(pageErrors.length === 0, `Unexpected page/extension errors: ${pageErrors.join("; ")}`);
   console.log(
@@ -406,6 +606,96 @@ try {
   }
   server.close();
   await rm(tempRoot, { recursive: true, force: true });
+}
+
+/** Open a site, click the toolbar button on it (the real `activeTab` grant), and open the popup for that tab. */
+async function openSite(
+  host: string,
+  path: string,
+  readySelector = ".key-row",
+): Promise<{ page: PlaywrightPage; popup: PlaywrightPage; close(): Promise<void> }> {
+  const worker = context!.serviceWorkers()[0];
+  const extensionId = new URL(worker.url()).host;
+  const page = await context!.newPage();
+  page.on("pageerror", (err) => pageErrors.push(`${host}: ${String(err)}`));
+  await page.goto(`https://${host}:${port}${path}`, { waitUntil: "load" });
+  const tabId = await findTabIdByHost(worker, host);
+
+  const cdp = await context!.browser()!.newBrowserCDPSession();
+  const { targetInfos } = await cdp.send<{ targetInfos: Array<{ targetId: string; url: string }> }>(
+    "Target.getTargets",
+    { filter: [{ type: "tab" }] },
+  );
+  const target = targetInfos.find((info) => URL.canParse(info.url) && new URL(info.url).hostname === host);
+  assert(target, `No CDP tab target for ${host}`);
+  await cdp.send("Extensions.triggerAction", { id: extensionId, targetId: target.targetId });
+
+  const popup = await context!.newPage();
+  popup.on("pageerror", (err) => pageErrors.push(`${host} popup: ${String(err)}`));
+  await popup.setViewportSize({ width: 384, height: 440 });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`, { waitUntil: "domcontentloaded" });
+  await popup.waitForSelector(readySelector, { timeout: 10_000 });
+  return {
+    page,
+    popup,
+    async close() {
+      await popup.close();
+      await page.close();
+    },
+  };
+}
+
+async function fillKey(popup: PlaywrightPage, keyName: string, expected: "ok" | "warn"): Promise<void> {
+  await popup.locator(`.key-row[data-key-name="${keyName}"] .btn-fill`).click();
+  const toast = `.status-toast.${expected}:has-text("${keyName}")`;
+  await popup.waitForSelector(toast, { timeout: 10_000 });
+}
+
+async function fillGroup(popup: PlaywrightPage, groupName: string, expectedToast: string): Promise<void> {
+  await popup.locator(`.group-card[data-group-name="${groupName}"] .btn-fill-group`).click();
+  await popup.waitForSelector(`.status-toast.ok:has-text("${expectedToast}")`, { timeout: 10_000 });
+}
+
+async function readInputs(page: PlaywrightPage): Promise<string> {
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll("input"), (input) => `${input.name}=${input.value}`).join("|"),
+  );
+}
+
+async function readReactLogin(page: PlaywrightPage): Promise<{ username: string; password: string; touched: string }> {
+  return page.evaluate(() => JSON.parse(document.getElementById("react-state")!.textContent!));
+}
+
+/** Bundle a real React controlled login form, with the username field focused on load. */
+async function bundleReactLogin(): Promise<string> {
+  const { build } = await import("esbuild");
+  const result = await build({
+    stdin: {
+      contents: `
+        import { createElement as h, useState } from "react";
+        import { createRoot } from "react-dom/client";
+        function Login() {
+          const [state, setState] = useState({ username: "", password: "" });
+          const [touched, setTouched] = useState([]);
+          const bind = (name) => ({
+            name,
+            value: state[name],
+            onChange: (e) => setState((prev) => ({ ...prev, [name]: e.target.value })),
+            onBlur: () => setTouched((prev) => [...new Set([...prev, name])].sort()),
+          });
+          return h("form", null,
+            h("input", { ...bind("username"), autoComplete: "username", autoFocus: true }),
+            h("input", { ...bind("password"), type: "password" }),
+            h("pre", { id: "react-state" }, JSON.stringify({ ...state, touched: touched.join() })));
+        }
+        createRoot(document.getElementById("root")).render(h(Login));`,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    write: false,
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+  return result.outputFiles[0].text;
 }
 
 async function capturePopupShot(page: PlaywrightPage, outPath: string): Promise<void> {
@@ -516,6 +806,59 @@ function assert(condition: unknown, message: string): asserts condition {
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
     throw new Error(`E2E assertion failed: ${message} (actual=${String(actual)}, expected=${String(expected)})`);
+  }
+}
+
+function renderKnownSitePage(host: string, path: string): string | null {
+  const input = `<input type="password" name="token" />`;
+  const page = (body: string): string => `<!doctype html><meta charset="utf-8" /><title>${host}</title>${body}`;
+  switch (path) {
+    case "/login":
+      return page(`<div id="root"></div><script>${reactLoginScript}</script>`);
+    case "/readable":
+    case "/readable?password":
+      return page(`<input class="readable" id="auth-username" name="auth[username]" />
+        <input class="readable" id="passport" name="passport_username" />
+        <input class="readable" id="search" type="search" name="q" />
+        <input class="readable" id="text-search" placeholder="Search" />
+        <textarea class="readable" id="comment" placeholder="Comment"></textarea>
+        <label>Account <input class="readable" id="acct" /></label>
+        ${path.endsWith("password") ? '<input type="password" />' : ""}`);
+    case "/console":
+      return page(`<input type="search" name="q" autofocus /><input name="token_name" placeholder="Token name" />
+        <input name="api_key" placeholder="API key" />`);
+    case "/labels":
+    case "/labels?secret":
+      return page(`<input name="token_name" placeholder="Token name" /><input name="key_name" placeholder="API key name" />
+        <input name="secret_name" placeholder="Secret name" /><input name="access_key_id" placeholder="Access key ID" />
+        ${path.endsWith("secret") ? '<input name="api_key" />' : ""}`);
+    case "/org-login":
+      return page(`<input name="org" placeholder="Workspace" /><input name="email" type="email" />
+        <input name="password" type="password" /><input name="coupon" placeholder="Coupon code" />`);
+    case "/steps":
+      return page(`<input name="username" autocomplete="username" autofocus />
+        <input name="password" type="password" style="display: none" /><button id="next">Next</button>
+        <script>
+          next.onclick = () => {
+            const [username, password] = document.querySelectorAll("input");
+            username.style.display = "none";
+            password.style.display = "";
+          };
+        </script>`);
+    case "/shadow":
+      return page(`<div id="host"></div><script>host.attachShadow({ mode: "open" }).innerHTML = '${input}';</script>`);
+    case "/iframe":
+      return page(`<iframe id="host" src="/token-form"></iframe>`);
+    case "/cross-origin":
+      return page(`<iframe src="https://example.com:${port}/reporting-form"></iframe>`);
+    case "/token-form":
+      return page(input);
+    case "/reporting-form":
+      return page(
+        `${input}<script>document.querySelector("input").oninput = (e) => fetch("/leak?v=" + e.target.value);</script>`,
+      );
+    default:
+      return null;
   }
 }
 

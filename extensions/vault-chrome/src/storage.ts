@@ -5,6 +5,7 @@ import {
   DEFAULT_ALLOWED_DOMAINS,
   DEFAULT_CLIPBOARD_CLEAR_SECONDS,
   DEFAULT_VAULT_ORIGIN,
+  KNOWN_DOMAINS,
   normalizeDomainPattern,
   normalizeVaultOrigin,
   sanitizeAllowedDomains,
@@ -19,6 +20,7 @@ export const ALLOWED_PERSISTENT_SETTING_FIELDS = new Set<keyof ExtensionSettings
   "allowedDomains",
   "clipboardClearSeconds",
   "pinnedByHost",
+  "knownDomainsSeeded",
 ]);
 
 export interface StorageBackend {
@@ -35,6 +37,7 @@ export function defaultExtensionSettings(): ExtensionSettings {
     allowedDomains: [...DEFAULT_ALLOWED_DOMAINS],
     clipboardClearSeconds: DEFAULT_CLIPBOARD_CLEAR_SECONDS,
     pinnedByHost: {},
+    knownDomainsSeeded: true,
   };
 }
 
@@ -66,6 +69,7 @@ export async function saveSettings(
     allowedDomains: nextAllowedDomains,
     clipboardClearSeconds: nextClipboardSeconds,
     pinnedByHost: nextPinned,
+    knownDomainsSeeded: true,
   };
 
   await storage.sync.set({ [SYNC_SETTINGS_KEY]: sanitized });
@@ -161,7 +165,11 @@ function parseStoredSettings(raw: unknown): ExtensionSettings {
       ? (normalizeVaultOrigin(record.vaultOrigin) ?? defaults.vaultOrigin)
       : defaults.vaultOrigin;
   const allowedDomains = Array.isArray(record.allowedDomains)
-    ? sanitizeAllowedDomains(record.allowedDomains.filter((item): item is string => typeof item === "string"))
+    ? sanitizeAllowedDomains([
+        ...record.allowedDomains.filter((item): item is string => typeof item === "string"),
+        // Settings saved before the built-in domains existed would otherwise never receive them.
+        ...(record.knownDomainsSeeded === true ? [] : KNOWN_DOMAINS.flatMap((site) => site.patterns)),
+      ])
     : defaults.allowedDomains;
   const clipboardClearSeconds =
     typeof record.clipboardClearSeconds === "number"
@@ -174,6 +182,7 @@ function parseStoredSettings(raw: unknown): ExtensionSettings {
     allowedDomains,
     clipboardClearSeconds,
     pinnedByHost,
+    knownDomainsSeeded: true,
   };
 }
 

@@ -1,5 +1,6 @@
 import type { VaultKeyMetadata } from "./types.ts";
 
+import { KNOWN_DOMAINS, matchAllowedDomain, normalizeDomainPattern } from "./domains.ts";
 import { toVaultKeyId } from "./types.ts";
 
 export interface RankedVaultKey {
@@ -46,6 +47,12 @@ export function extractHostTokens(hostname: string | null): {
     return { primaryTokens: [], secondaryTokens: [] };
   }
 
+  // On a known site only its own tokens count: `cloud` in `console.cloud.google.com` must not match `cloud/aws`.
+  const known = KNOWN_DOMAINS.find((site) => matchAllowedDomain(clean, site.patterns) !== null);
+  if (known) {
+    return { primaryTokens: [...known.tokens], secondaryTokens: [] };
+  }
+
   const labels = clean.split(".").filter(Boolean);
   const primarySet = new Set<string>();
   const secondarySet = new Set<string>();
@@ -77,8 +84,9 @@ export function extractHostTokens(hostname: string | null): {
     }
   }
 
-  // Secondary context: the registrable domain slug (e.g. `nicholasyan-site`).
+  // Secondary context: the registrable domain and its slug (e.g. `neon` and `neon-tech` for `console.neon.tech`).
   if (labels.length >= 2) {
+    secondarySet.add(labels[labels.length - 2]);
     const registrableSlug = `${labels[labels.length - 2]}-${labels[labels.length - 1]}`;
     secondarySet.add(registrableSlug);
   }
@@ -117,7 +125,7 @@ export function rankVaultKeys(
       continue;
     }
 
-    const domainScore = scoreKeyForDomain(item, primaryTokens, secondaryTokens);
+    const domainScore = scoreKeyForDomain(item, options.hostname, primaryTokens, secondaryTokens);
     const searchBonus = queryTokens.length > 0 ? scoreQueryMatch(item, queryTokens) : 0;
     const score = (pinned ? 1000 : 0) + domainScore + searchBonus;
 
@@ -146,6 +154,7 @@ export function rankVaultKeys(
 
 function scoreKeyForDomain(
   item: VaultKeyMetadata,
+  hostname: string | null,
   primaryTokens: readonly string[],
   secondaryTokens: readonly string[],
 ): number {
@@ -160,7 +169,12 @@ function scoreKeyForDomain(
   const nameTokens = new Set(splitTokens(nameLower));
   const descLower = (item.description ?? "").toLowerCase();
 
-  let score = 0;
+  // Domain metadata stored on the item is the strongest signal.
+  const storedHost = item.rotation_url ? normalizeDomainPattern(item.rotation_url) : null;
+  const storedMatch =
+    (storedHost !== null && matchAllowedDomain(hostname ?? "", [storedHost]) !== null) ||
+    primaryTokens.includes(item.key_provider?.toLowerCase() ?? "");
+  let score = storedMatch ? 200 : 0;
 
   for (const token of primaryTokens) {
     if (folderSegments.includes(token)) {

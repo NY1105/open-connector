@@ -353,6 +353,35 @@ body {
   border-color: var(--success-border);
 }
 
+.group-card {
+  display: grid;
+  gap: 5px;
+  padding: 8px 5px 5px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--muted);
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px 2px;
+}
+
+.group-roles {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+/* One primary action per group: its member buttons step back. */
+.group-card .key-row .btn-fill {
+  border-color: var(--border);
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
 .key-left {
   display: flex;
   align-items: flex-start;

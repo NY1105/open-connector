@@ -1,17 +1,33 @@
 import type { TargetFieldSummary } from "./types.ts";
 
-export interface InjectedFillResult {
-  ok: boolean;
-  fieldLabel?: string;
-  inputType?: string;
-  reason?: string;
+export interface FieldRequest {
+  /** Origin verified by the service worker. A page that navigated elsewhere in the meantime is never touched. */
+  origin: string;
+  /** Keys filled together as one credential group. Each goes only into a field that clearly asks for it. */
+  group: boolean;
+  /** Without a `value`, a key is only matched to its field. Nothing is written. */
+  keys: { name: string; value?: string }[];
+}
+
+export interface FieldMatch extends TargetFieldSummary {
+  keyName: string;
 }
 
 /**
- * Self-contained page inspection function suitable for `chrome.scripting.executeScript`.
- * Reads only field metadata (never field values).
+ * Self-contained page function for `chrome.scripting.executeScript`: match keys to visible fields and write the
+ * values that were given. Returns the matched keys only. With `null` it describes the likely target field.
+ * Never reads field values.
+ *
+ * Searches the top document, open shadow roots and same-origin iframes. A cross-origin iframe exposes no
+ * `contentDocument`, so it can never be inspected or filled.
  */
-export function injectedInspectTargetField(doc: Document = document): TargetFieldSummary {
+export function injectedFillFields(request: FieldRequest | null, doc: Document = document): FieldMatch[] {
+  type Field = HTMLInputElement | HTMLTextAreaElement;
+  type FieldKind = "password" | "token" | "identity" | "freeText" | "neutral";
+  type KeyKind = "password" | "token" | "identity" | "detail";
+  /** `ownWords` is set for token keys only. */
+  type KeyRole = { field: RegExp; kind: KeyKind; ownWords?: string };
+
   const blockedTypes = new Set([
     "hidden",
     "checkbox",
@@ -29,314 +45,266 @@ export function injectedInspectTargetField(doc: Document = document): TargetFiel
     "time",
     "week",
   ]);
-  const tokenHintRegex =
-    /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
+  // Every pattern below runs on `wordsOf`: lower-case words split by single spaces, so `passport` is never `pass`.
+  const freeTextWords = /\b(search|query|filter|comments?|message|notes?|reply|feedback|chat|bio|description)\b/;
+  const nameWords = /user ?name|e ?mail|\bhandle\b/;
+  const tokenWords =
+    /\b(tokens?|secret|bearer|credentials?|apikey|(api|owner|access|private|secret|service|license|auth|signing) key)\b/;
+  /** A token's metadata, such as "Token name" or "Access key ID", is not the token. */
+  const tokenDetailWords = /\b(name|id|identifier|title|label|expir\w*)\b/;
+  const accountWords = /\b(user|account|login|identifier)\b/;
 
-  const isEditableField = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
-    if (!el) return false;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "textarea") {
-      const ta = el as HTMLTextAreaElement;
-      return !ta.disabled && !ta.readOnly;
-    }
-    if (tag !== "input") return false;
-    const input = el as HTMLInputElement;
-    const type = (input.type || "text").toLowerCase();
-    return !blockedTypes.has(type) && !input.disabled && !input.readOnly;
+  /** Key role -> the words a field uses to ask for it. The first match wins, so passwords are never misread. */
+  const keyRoles: { key: RegExp; field: RegExp; kind: KeyKind }[] = [
+    {
+      key: /password|passwd|passcode|passphrase|pwd|(^|[^a-z])(pass|pin)([^a-z]|$)/i,
+      field: /\bpass(word|wd|code|phrase)?\b/,
+      kind: "password",
+    },
+    { key: /mail$/i, field: /e ?mail/, kind: "identity" },
+    { key: /(user_?name|user_id|user|login)$/i, field: /user ?name|\b(user|login|handle)\b/, kind: "identity" },
+    { key: /account(_s?id)?$/i, field: /\baccount\b/, kind: "detail" },
+    {
+      key: /(org|organization|tenant|workspace|team|company)(_(id|slug|name))?$|subdomain$/i,
+      field: /\b(org|organi[sz]ation|tenant|workspace|team|company|subdomain)\b/,
+      kind: "detail",
+    },
+    { key: /region$/i, field: /\bregion\b/, kind: "detail" },
+    { key: /project_(id|ref)$/i, field: /\bproject\b/, kind: "detail" },
+  ];
+
+  const typeOf = (el: Field): string =>
+    el.tagName.toLowerCase() === "textarea" ? "textarea" : (el.type || "text").toLowerCase();
+
+  const isFillable = (el: Element | null): el is Field => {
+    if (!el || !["input", "textarea"].includes(el.tagName.toLowerCase())) return false;
+    const field = el as Field;
+    if (blockedTypes.has(typeOf(field)) || field.disabled || field.readOnly) return false;
+    if (field.hidden || field.getAttribute("aria-hidden") === "true") return false;
+    const style = field.ownerDocument.defaultView?.getComputedStyle(field);
+    if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
+    const rect = field.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
   };
 
-  const isVisible = (el: HTMLElement): boolean => {
-    const view = el.ownerDocument?.defaultView;
-    if (view && typeof view.getComputedStyle === "function") {
-      const style = view.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-        return false;
-      }
-    }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-    if (typeof el.getBoundingClientRect === "function") {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) {
-        return false;
-      }
-    }
-    return true;
-  };
+  /** Nested tree behind an element: its open shadow root, or its document when it is a same-origin iframe. */
+  const innerRoot = (el: Element): Document | ShadowRoot | null =>
+    el.shadowRoot ?? (el as HTMLIFrameElement).contentDocument ?? null;
 
-  const describeField = (el: HTMLInputElement | HTMLTextAreaElement): string => {
-    const aria = el.getAttribute("aria-label")?.trim();
-    if (aria) return aria;
-    if (el.id) {
-      const labelEl = doc.querySelector(`label[for="${CSS.escape ? CSS.escape(el.id) : el.id}"]`);
-      const labelText = labelEl?.textContent?.trim();
-      if (labelText) return labelText;
-    }
-    const parentLabel = el.closest?.("label")?.textContent?.trim();
-    if (parentLabel) return parentLabel;
-    const placeholder = el.getAttribute("placeholder")?.trim();
-    if (placeholder) return placeholder;
-    const name = el.getAttribute("name")?.trim();
-    if (name) return name;
-    if (el.tagName.toLowerCase() === "textarea") return "Text area";
-    return (el as HTMLInputElement).type === "password" ? "Password" : "Text input";
-  };
-
-  const getDeepActiveElement = (): Element | null => {
-    let active: Element | null = doc.activeElement;
-    while (active && "shadowRoot" in active && active.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    return active;
-  };
-
-  const active = getDeepActiveElement();
-  if (isEditableField(active) && isVisible(active)) {
-    return {
-      found: true,
-      label: describeField(active),
-      inputType: active.tagName.toLowerCase() === "textarea" ? "textarea" : (active as HTMLInputElement).type || "text",
-      isFocused: true,
-    };
-  }
-
-  const allCandidates = Array.from(doc.querySelectorAll("input, textarea")).filter(
-    (node): node is HTMLInputElement | HTMLTextAreaElement => isEditableField(node) && isVisible(node),
-  );
-
-  const passwordField = allCandidates.find(
-    (el) =>
-      el.tagName.toLowerCase() === "input" && ((el as HTMLInputElement).type || "text").toLowerCase() === "password",
-  );
-  if (passwordField) {
-    return {
-      found: true,
-      label: describeField(passwordField),
-      inputType: "password",
-      isFocused: false,
-    };
-  }
-
-  const tokenField = allCandidates.find((el) => {
-    const label = describeField(el);
-    const meta = [
-      el.getAttribute("name") ?? "",
-      el.getAttribute("id") ?? "",
-      el.getAttribute("placeholder") ?? "",
-      el.getAttribute("aria-label") ?? "",
-      el.getAttribute("autocomplete") ?? "",
-      label,
-    ].join(" ");
-    return tokenHintRegex.test(meta);
-  });
-  if (tokenField) {
-    return {
-      found: true,
-      label: describeField(tokenField),
-      inputType:
-        tokenField.tagName.toLowerCase() === "textarea" ? "textarea" : (tokenField as HTMLInputElement).type || "text",
-      isFocused: false,
-    };
-  }
-
-  if (allCandidates.length === 1) {
-    const single = allCandidates[0];
-    return {
-      found: true,
-      label: describeField(single),
-      inputType: single.tagName.toLowerCase() === "textarea" ? "textarea" : (single as HTMLInputElement).type || "text",
-      isFocused: false,
-    };
-  }
-
-  return {
-    found: false,
-    label: "",
-    inputType: "",
-    isFocused: false,
-  };
-}
-
-/**
- * Self-contained page input filler suitable for `chrome.scripting.executeScript`.
- * Uses the native prototype `value` setter and resets React's `_valueTracker` when present,
- * then dispatches `input` and `change` events so React, Vue, and vanilla inputs update immediately.
- */
-export function injectedFillTargetField(secretValue: string, doc: Document = document): InjectedFillResult {
-  const blockedTypes = new Set([
-    "hidden",
-    "checkbox",
-    "radio",
-    "submit",
-    "button",
-    "file",
-    "image",
-    "reset",
-    "range",
-    "color",
-    "date",
-    "datetime-local",
-    "month",
-    "time",
-    "week",
-  ]);
-  const tokenHintRegex =
-    /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
-
-  const isEditableField = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
-    if (!el) return false;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "textarea") {
-      const ta = el as HTMLTextAreaElement;
-      return !ta.disabled && !ta.readOnly;
-    }
-    if (tag !== "input") return false;
-    const input = el as HTMLInputElement;
-    const type = (input.type || "text").toLowerCase();
-    return !blockedTypes.has(type) && !input.disabled && !input.readOnly;
-  };
-
-  const isVisible = (el: HTMLElement): boolean => {
-    const view = el.ownerDocument?.defaultView;
-    if (view && typeof view.getComputedStyle === "function") {
-      const style = view.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-        return false;
-      }
-    }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-    if (typeof el.getBoundingClientRect === "function") {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  const describeField = (el: HTMLInputElement | HTMLTextAreaElement): string => {
-    const aria = el.getAttribute("aria-label")?.trim();
-    if (aria) return aria;
-    if (el.id) {
-      const labelEl = doc.querySelector(`label[for="${CSS.escape ? CSS.escape(el.id) : el.id}"]`);
-      const labelText = labelEl?.textContent?.trim();
-      if (labelText) return labelText;
-    }
-    const parentLabel = el.closest?.("label")?.textContent?.trim();
-    if (parentLabel) return parentLabel;
-    const placeholder = el.getAttribute("placeholder")?.trim();
-    if (placeholder) return placeholder;
-    const name = el.getAttribute("name")?.trim();
-    if (name) return name;
-    if (el.tagName.toLowerCase() === "textarea") return "Text area";
-    return (el as HTMLInputElement).type === "password" ? "Password" : "Text input";
-  };
-
-  const getDeepActiveElement = (): Element | null => {
-    let active: Element | null = doc.activeElement;
-    while (active && "shadowRoot" in active && active.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    return active;
-  };
-
-  const selectTarget = (): HTMLInputElement | HTMLTextAreaElement | null => {
-    const active = getDeepActiveElement();
-    if (isEditableField(active) && isVisible(active)) {
-      return active;
-    }
-
-    const allCandidates = Array.from(doc.querySelectorAll("input, textarea")).filter(
-      (node): node is HTMLInputElement | HTMLTextAreaElement => isEditableField(node) && isVisible(node),
-    );
-
-    const passwordField = allCandidates.find(
-      (el) =>
-        el.tagName.toLowerCase() === "input" && ((el as HTMLInputElement).type || "text").toLowerCase() === "password",
-    );
-    if (passwordField) return passwordField;
-
-    const tokenField = allCandidates.find((el) => {
-      const label = describeField(el);
-      const meta = [
-        el.getAttribute("name") ?? "",
-        el.getAttribute("id") ?? "",
-        el.getAttribute("placeholder") ?? "",
-        el.getAttribute("aria-label") ?? "",
-        el.getAttribute("autocomplete") ?? "",
-        label,
-      ].join(" ");
-      return tokenHintRegex.test(meta);
+  const collectFields = (root: Document | ShadowRoot): Field[] =>
+    Array.from(root.querySelectorAll("*")).flatMap((el) => {
+      const inner = innerRoot(el);
+      return inner ? collectFields(inner) : isFillable(el) ? [el] : [];
     });
-    if (tokenField) return tokenField;
 
-    if (allCandidates.length === 1) {
-      return allCandidates[0];
+  const deepActiveElement = (): Element | null => {
+    let active = doc.activeElement;
+    for (let inner = active && innerRoot(active); inner?.activeElement; inner = innerRoot(active!)) {
+      active = inner.activeElement;
     }
-
-    return null;
+    return active;
   };
 
-  const target = selectTarget();
-  if (!target) {
-    return { ok: false, reason: "no_target_input" };
-  }
-
-  const view = target.ownerDocument?.defaultView ?? globalThis;
-  const isTextarea = target.tagName.toLowerCase() === "textarea";
-  const proto = isTextarea ? view.HTMLTextAreaElement?.prototype : view.HTMLInputElement?.prototype;
-  const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
-
-  const previousValue = target.value;
-  if (typeof target.focus === "function") {
-    target.focus();
-  }
-
-  if (nativeSetter) {
-    nativeSetter.call(target, secretValue);
-  } else {
-    target.value = secretValue;
-  }
-
-  // Ensure React's internal value tracker observes a change even if value matched or was updated programmatically.
-  const tracker = (target as unknown as { _valueTracker?: { setValue?(value: string): void } })._valueTracker;
-  if (tracker && typeof tracker.setValue === "function") {
-    tracker.setValue(previousValue === secretValue ? "" : previousValue);
-  }
-
-  const InputEventCtor = view.InputEvent;
-  if (typeof InputEventCtor === "function") {
-    target.dispatchEvent(
-      new InputEventCtor("input", {
-        bubbles: true,
-        cancelable: false,
-        inputType: "insertText",
-        data: null,
-      }),
+  const describeField = (el: Field): string => {
+    const labelFor = el.id
+      ? (el.getRootNode() as Document | ShadowRoot).querySelector(`label[for="${CSS.escape(el.id)}"]`)
+      : null;
+    return (
+      el.getAttribute("aria-label")?.trim() ||
+      labelFor?.textContent?.trim() ||
+      el.closest("label")?.textContent?.trim() ||
+      el.getAttribute("placeholder")?.trim() ||
+      el.getAttribute("name")?.trim() ||
+      (typeOf(el) === "textarea" ? "Text area" : typeOf(el) === "password" ? "Password" : "Text input")
     );
-  } else {
-    target.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-  target.dispatchEvent(new Event("change", { bubbles: true }));
+  };
 
-  // Brief emerald confirmation ring that restores inline style cleanly.
-  if (target.style) {
-    const prevOutline = target.style.outline;
-    const prevOutlineOffset = target.style.outlineOffset;
+  const toWords = (text: string): string =>
+    text
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/[^a-zA-Z0-9]+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  /** Everything a field says about itself, as words. */
+  const wordsOf = (el: Field): string =>
+    toWords(
+      [
+        el.getAttribute("name"),
+        el.id,
+        el.getAttribute("placeholder"),
+        el.getAttribute("autocomplete"),
+        describeField(el),
+      ].join(" "),
+    );
+
+  /** The page itself declares this as the username/email box. */
+  const isDeclaredIdentity = (el: Field): boolean =>
+    typeOf(el) === "email" || /\b(username|email)\b/i.test(el.getAttribute("autocomplete") ?? "");
+
+  /**
+   * Only `type="password"` counts as a password box. Among readable fields, search/comment and username/email
+   * words beat token words. `user` and `account` alone do not: `user[api_key]` still asks for a key.
+   */
+  const kindOf = (el: Field): FieldKind => {
+    if (typeOf(el) === "password") return "password";
+    if (isDeclaredIdentity(el)) return "identity";
+    const words = wordsOf(el);
+    if (typeOf(el) === "search" || freeTextWords.test(words)) return "freeText";
+    if (nameWords.test(words)) return "identity";
+    if (tokenWords.test(words) && !tokenDetailWords.test(words)) return "token";
+    return accountWords.test(words) ? "identity" : "neutral";
+  };
+
+  const active = deepActiveElement();
+  const fields = collectFields(doc);
+
+  const summarize = (el: Field): TargetFieldSummary => ({
+    found: true,
+    label: describeField(el),
+    inputType: typeOf(el),
+    isFocused: el === active,
+  });
+
+  const roleOf = (keyName: string): KeyRole => {
+    // Any other name is a token. It also matches a field labelled with the same words (`shop:SHOP_CODE`).
+    const ownWords = toWords(keyName.replace(/^.*:/, ""));
+    return (
+      keyRoles.find((role) => role.key.test(keyName)) ?? {
+        field: ownWords ? new RegExp(`\\b${ownWords}\\b`) : /(?!)/,
+        kind: "token",
+        ownWords,
+      }
+    );
+  };
+
+  /** `TOKEN` must not enter "Token name", while `ACCESS_KEY_ID` belongs in "Access key ID". */
+  const namesKey = (el: Field, field: RegExp, ownWords: string): boolean => {
+    const words = wordsOf(el);
+    return (
+      field.test(words) &&
+      words.split(" ").every((word) => !tokenDetailWords.test(word) || ownWords.split(" ").includes(word))
+    );
+  };
+
+  /**
+   * Hard boundary for every fill, focused or not. A password goes only into `type="password"`. A token goes only
+   * there or into a field that asks for it by name. Nothing goes into search or comment boxes.
+   */
+  const accepts = (el: Field, { field, kind, ownWords = "" }: KeyRole): boolean => {
+    const fieldKind = kindOf(el);
+    switch (kind) {
+      case "password":
+        return fieldKind === "password";
+      case "token":
+        return ["password", "token"].includes(fieldKind) || (fieldKind === "neutral" && namesKey(el, field, ownWords));
+      case "identity":
+        return ["identity", "neutral"].includes(fieldKind);
+      case "detail":
+        return ["identity", "neutral"].includes(fieldKind) && !isDeclaredIdentity(el);
+    }
+  };
+
+  const asksForToken = (el: Field): boolean => tokenWords.test(wordsOf(el));
+
+  /** One key: the focused field if it accepts the key, else the best visible match. */
+  const pickField = (keyName: string): Field | undefined => {
+    const role = roleOf(keyName);
+    const usable = fields.filter((el) => accepts(el, role));
+    const focused = usable.find((el) => el === active);
+    const byWords = usable.find((el) => role.field.test(wordsOf(el)));
+    // After filling "Secret access key" that box has focus, yet `ACCESS_KEY_ID` belongs in "Access key ID".
+    const hasBetterLabel = role.kind === "token" && byWords && focused && !role.field.test(wordsOf(focused));
+    if (focused && !hasBetterLabel) return focused;
+    switch (role.kind) {
+      case "password":
+        return usable.find((el) => !asksForToken(el)) ?? usable[0];
+      case "token":
+        return byWords ?? usable.find(asksForToken) ?? usable[0];
+      case "identity":
+        return (
+          byWords ?? usable.find((el) => kindOf(el) === "identity") ?? (fields.length === 1 ? usable[0] : undefined)
+        );
+      case "detail":
+        return byWords ?? (fields.length === 1 ? usable[0] : undefined);
+    }
+  };
+
+  /** A group: focus is ignored, each field is used once, and a key without a clear field is left out. */
+  const matchGroup = (names: string[]): Map<string, Field> => {
+    const matched = new Map<string, Field>();
+    const claim = (kind: KeyKind, isClear: (el: Field, words: RegExp) => boolean): void => {
+      for (const name of names) {
+        const role = roleOf(name);
+        if (role.kind !== kind || matched.has(name)) continue;
+        const el = fields.find(
+          (field) => ![...matched.values()].includes(field) && accepts(field, role) && isClear(field, role.field),
+        );
+        if (el) matched.set(name, el);
+      }
+    };
+    const byWords = (el: Field, words: RegExp): boolean => words.test(wordsOf(el));
+    // Most specific words first: `login` also appears in `login_org`.
+    claim("detail", byWords);
+    claim("identity", byWords);
+    // One box that takes either a username or an email.
+    const hasIdentity = (): boolean => [...matched.keys()].some((name) => roleOf(name).kind === "identity");
+    claim("identity", (el) => !hasIdentity() && kindOf(el) === "identity");
+    claim("token", byWords);
+    claim("token", asksForToken);
+    claim("password", (el) => !asksForToken(el));
+    claim("password", () => true);
+    // Some logins take an API token in the password box.
+    if (!names.some((name) => roleOf(name).kind === "password")) {
+      claim("token", () => true);
+    }
+    return matched;
+  };
+
+  if (!request) {
+    const likely = pickField("TOKEN") ?? pickField("LOGIN");
+    return likely ? [{ keyName: "", ...summarize(likely) }] : [];
+  }
+  if (doc.location.origin !== request.origin) {
+    return [];
+  }
+
+  const targets = request.group
+    ? matchGroup(request.keys.map((key) => key.name))
+    : new Map(
+        request.keys.flatMap(({ name }) => {
+          const el = pickField(name);
+          return el ? [[name, el] as const] : [];
+        }),
+      );
+  // Describe before writing: a page may re-render its labels as soon as the first value lands.
+  const matches = [...targets].map(([keyName, el]) => ({ keyName, ...summarize(el) }));
+  for (const { name, value } of request.keys) {
+    const target = targets.get(name);
+    if (target && value !== undefined) writeValue(target, value);
+  }
+  return matches;
+
+  function writeValue(target: Field, value: string): void {
+    const view = target.ownerDocument.defaultView ?? window;
+    const proto = typeOf(target) === "textarea" ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
+    target.focus();
+    // The native setter bypasses framework overrides on the element, so React sees a changed value on `input`.
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, value);
+    // `composed` lets listeners outside a shadow root see the events, as they do for real typing.
+    target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    // The popup holds window focus, so the page gets no blur of its own. Forms that validate or commit on blur need one.
+    target.dispatchEvent(new Event("blur", { composed: true }));
+    target.dispatchEvent(new Event("focusout", { bubbles: true, composed: true }));
+
+    // Brief emerald confirmation ring that restores inline style cleanly.
+    const { outline, outlineOffset } = target.style;
     target.style.outline = "2px solid #16a34a";
     target.style.outlineOffset = "1px";
-    view.setTimeout?.(() => {
-      target.style.outline = prevOutline;
-      target.style.outlineOffset = prevOutlineOffset;
+    view.setTimeout(() => {
+      target.style.outline = outline;
+      target.style.outlineOffset = outlineOffset;
     }, 1100);
   }
-
-  return {
-    ok: true,
-    fieldLabel: describeField(target),
-    inputType: isTextarea ? "textarea" : (target as HTMLInputElement).type || "text",
-  };
 }

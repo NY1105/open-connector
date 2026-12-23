@@ -209,6 +209,8 @@ function normalizeKeyList(raw: unknown): VaultKeyMetadata[] {
       updated_at: typeof record.updated_at === "string" ? record.updated_at : "",
       hint: typeof record.hint === "string" ? record.hint : "••••",
       description: typeof record.description === "string" ? record.description : undefined,
+      key_provider: typeof record.key_provider === "string" ? record.key_provider : undefined,
+      rotation_url: typeof record.rotation_url === "string" ? record.rotation_url : undefined,
     });
   }
   return items;
