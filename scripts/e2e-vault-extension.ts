@@ -124,6 +124,14 @@ const mockKeys = [
     updated_at: "2026-12-17T06:49:46Z",
     hint: "••••o_8Y",
   },
+  ...["LINEAR_EMAIL", "LINEAR_PASSWORD", "LINEAR_ORG_SLUG"].map((name) => ({
+    name,
+    scope: "work",
+    folder: "dev/linear",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
   ...["GITHUB_USERNAME", "GITHUB_PASSWORD"].map((name) => ({
     name,
     scope: "personal",
@@ -454,6 +462,46 @@ try {
   await github.close();
   console.log("[e2e] PASS: real React login on a known site, both fields, wrong field focused");
 
+  // 7. Credential groups: one click fills every visible member.
+  const pair = await openSite("github.com", "/login");
+  const pairReveals = counters.revealCalls;
+  assertEqual(await pair.popup.locator('.group-card[data-group-name="GITHUB"] .key-row').count(), 2, "2-key group");
+  if (shotsDir) {
+    await capturePopupShot(pair.popup, join(shotsDir, "popup-group.png"));
+  }
+  await fillGroup(pair.popup, "GITHUB", "2 of 2");
+  login = await readReactLogin(pair.page);
+  assertEqual(login.username, TEST_USERNAME, "Group fill must set the username");
+  assertEqual(login.password, TEST_SECRET_VALUE, "Group fill must set the password");
+  assertEqual(counters.revealCalls, pairReveals + 2, "Group fill must reveal each member once");
+  if (shotsDir) {
+    await capturePopupShot(pair.popup, join(shotsDir, "popup-group-filled.png"));
+  }
+  await pair.close();
+
+  const triple = await openSite("linear.app", "/org-login");
+  await fillGroup(triple.popup, "LINEAR", "3 of 3");
+  assertEqual(
+    await readInputs(triple.page),
+    `org=${TEST_SECRET_VALUE}|email=${TEST_SECRET_VALUE}|password=${TEST_SECRET_VALUE}|coupon=`,
+    "3-key group must fill its 3 fields and leave the coupon field empty",
+  );
+  await triple.close();
+
+  const steps = await openSite("github.com", "/steps");
+  const stepReveals = counters.revealCalls;
+  await fillGroup(steps.popup, "GITHUB", "Filled GITHUB_USERNAME · 1 of 2");
+  assertEqual(counters.revealCalls, stepReveals + 1, "Step 1 must not reveal the password");
+  await steps.page.locator("#next").click();
+  await fillGroup(steps.popup, "GITHUB", "Filled GITHUB_PASSWORD · 1 of 2");
+  assertEqual(
+    await readInputs(steps.page),
+    `username=${TEST_USERNAME}|password=${TEST_SECRET_VALUE}`,
+    "Both steps must be filled",
+  );
+  await steps.close();
+  console.log("[e2e] PASS: credential groups fill 2 keys, 3 keys and a two-step login");
+
   for (const path of ["/shadow", "/iframe"]) {
     const site = await openSite("supabase.com", path);
     await fillKey(site.popup, "SUPABASE_ACCESS_TOKEN", "ok");
@@ -537,6 +585,17 @@ async function fillKey(popup: PlaywrightPage, keyName: string, expected: "ok" | 
   await popup.locator(`.key-row[data-key-name="${keyName}"] .btn-fill`).click();
   const toast = `.status-toast.${expected}:has-text("${keyName}")`;
   await popup.waitForSelector(toast, { timeout: 10_000 });
+}
+
+async function fillGroup(popup: PlaywrightPage, groupName: string, expectedToast: string): Promise<void> {
+  await popup.locator(`.group-card[data-group-name="${groupName}"] .btn-fill-group`).click();
+  await popup.waitForSelector(`.status-toast.ok:has-text("${expectedToast}")`, { timeout: 10_000 });
+}
+
+async function readInputs(page: PlaywrightPage): Promise<string> {
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll("input"), (input) => `${input.name}=${input.value}`).join("|"),
+  );
 }
 
 async function readReactLogin(page: PlaywrightPage): Promise<{ username: string; password: string; touched: string }> {
@@ -692,6 +751,19 @@ function renderKnownSitePage(host: string, path: string): string | null {
   switch (path) {
     case "/login":
       return page(`<div id="root"></div><script>${reactLoginScript}</script>`);
+    case "/org-login":
+      return page(`<input name="org" placeholder="Workspace" /><input name="email" type="email" />
+        <input name="password" type="password" /><input name="coupon" placeholder="Coupon code" />`);
+    case "/steps":
+      return page(`<input name="username" autocomplete="username" autofocus />
+        <input name="password" type="password" style="display: none" /><button id="next">Next</button>
+        <script>
+          next.onclick = () => {
+            const [username, password] = document.querySelectorAll("input");
+            username.style.display = "none";
+            password.style.display = "";
+          };
+        </script>`);
     case "/shadow":
       return page(`<div id="host"></div><script>host.attachShadow({ mode: "open" }).innerHTML = '${input}';</script>`);
     case "/iframe":

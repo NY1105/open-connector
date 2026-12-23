@@ -1,25 +1,31 @@
 import type { TargetFieldSummary } from "./types.ts";
 
-export interface FieldFillRequest {
-  /** Vault key name. Decides whether the value belongs in a username/email field or in a secret field. */
-  keyName: string;
-  value: string;
-  /** Origin verified by the service worker. A page that navigated elsewhere in the meantime is never filled. */
+export interface FieldRequest {
+  /** Origin verified by the service worker. A page that navigated elsewhere in the meantime is never touched. */
   origin: string;
+  /** Keys filled together as one credential group. Each goes only into a field that clearly asks for it. */
+  group: boolean;
+  /** Without a `value`, a key is only matched to its field. Nothing is written. */
+  keys: { name: string; value?: string }[];
+}
+
+export interface FieldMatch extends TargetFieldSummary {
+  keyName: string;
 }
 
 /**
- * Self-contained page function for `chrome.scripting.executeScript`: find the target field and, when `fill`
- * is given, write the value into it. With `fill: null` it only reads field metadata, never field values.
+ * Self-contained page function for `chrome.scripting.executeScript`: match keys to visible fields and write the
+ * values that were given. Returns the matched keys only. With `null` it describes the likely target field.
+ * Never reads field values.
  *
  * Searches the top document, open shadow roots and same-origin iframes. A cross-origin iframe exposes no
  * `contentDocument`, so it can never be inspected or filled.
  */
-export function injectedTargetField(fill: FieldFillRequest | null, doc: Document = document): TargetFieldSummary {
+export function injectedFillFields(request: FieldRequest | null, doc: Document = document): FieldMatch[] {
   type Field = HTMLInputElement | HTMLTextAreaElement;
   type FieldKind = "secret" | "identity" | "neutral";
+  type KeyKind = "secret" | "identity" | "detail";
 
-  const notFound: TargetFieldSummary = { found: false, label: "", inputType: "", isFocused: false };
   const blockedTypes = new Set([
     "hidden",
     "checkbox",
@@ -40,7 +46,21 @@ export function injectedTargetField(fill: FieldFillRequest | null, doc: Document
   const secretHintRegex =
     /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
   const identityHintRegex = /(e-?mail|user[-_\s]?(name|id)|login)/i;
-  const identityKeyRegex = /(e?mail|user_?name|user|login)$/i;
+  /** Key role -> the words a field uses to ask for it. The first match wins. */
+  const keyRoles: { key: RegExp; field: RegExp; kind: KeyKind }[] = [
+    { key: /mail$/i, field: /e-?mail/i, kind: "identity" },
+    { key: /(user_?name|user_id|user|login)$/i, field: /user|login/i, kind: "identity" },
+    { key: /pass(word|code|phrase)$/i, field: /pass/i, kind: "secret" },
+    { key: /account(_s?id)?$/i, field: /account/i, kind: "detail" },
+    {
+      key: /(org|organization|tenant|workspace|team|company)(_(id|slug|name))?$|subdomain$/i,
+      field: /\b(org|organi[sz]ation|tenant|workspace|team|company|subdomain)/i,
+      kind: "detail",
+    },
+    { key: /region$/i, field: /region/i, kind: "detail" },
+    { key: /project_(id|ref)$/i, field: /project/i, kind: "detail" },
+    { key: /(token|key|secret)$/i, field: /token|key|secret/i, kind: "secret" },
+  ];
 
   const typeOf = (el: Field): string =>
     el.tagName.toLowerCase() === "textarea" ? "textarea" : (el.type || "text").toLowerCase();
@@ -88,13 +108,24 @@ export function injectedTargetField(fill: FieldFillRequest | null, doc: Document
     );
   };
 
+  /** Everything a field says about itself, for matching by words. */
+  const metaOf = (el: Field): string =>
+    [
+      el.getAttribute("name"),
+      el.id,
+      el.getAttribute("placeholder"),
+      el.getAttribute("autocomplete"),
+      describeField(el),
+    ].join(" ");
+
+  /** The page itself declares this as the username/email box. */
+  const isDeclaredIdentity = (el: Field): boolean =>
+    typeOf(el) === "email" || /\b(username|email)\b/i.test(el.getAttribute("autocomplete") ?? "");
+
   const kindOf = (el: Field): FieldKind => {
     if (typeOf(el) === "password") return "secret";
-    const autocomplete = el.getAttribute("autocomplete") ?? "";
-    if (typeOf(el) === "email" || /\b(username|email)\b/i.test(autocomplete)) return "identity";
-    const meta = [el.getAttribute("name"), el.id, el.getAttribute("placeholder"), autocomplete, describeField(el)].join(
-      " ",
-    );
+    if (isDeclaredIdentity(el)) return "identity";
+    const meta = metaOf(el);
     if (secretHintRegex.test(meta)) return "secret";
     return identityHintRegex.test(meta) ? "identity" : "neutral";
   };
@@ -102,56 +133,130 @@ export function injectedTargetField(fill: FieldFillRequest | null, doc: Document
   const active = deepActiveElement();
   const fields = collectFields(doc);
 
-  /**
-   * The focused field wins unless it is the wrong kind: a password must never land in a focused email box
-   * (where it would be readable), nor a username in the password box.
-   */
-  const pickField = (wanted: "secret" | "identity"): Field | undefined => {
+  const summarize = (el: Field): TargetFieldSummary => ({
+    found: true,
+    label: describeField(el),
+    inputType: typeOf(el),
+    isFocused: el === active,
+  });
+
+  const roleOf = (keyName: string): { field: RegExp; kind: KeyKind } =>
+    keyRoles.find((role) => role.key.test(keyName)) ?? {
+      // An unknown name in an explicit group (`owner:SHOP_CODE`) matches a field that uses the same words.
+      field: new RegExp(
+        keyName
+          .replace(/^.*:/, "")
+          .split(/[^a-z0-9]+/i)
+          .filter(Boolean)
+          .join("[^a-z0-9]*") || "(?!)",
+        "i",
+      ),
+      kind: "secret",
+    };
+
+  /** A secret never goes into a readable username/email box, and nothing else goes into a password box. */
+  const isSafe = (el: Field, kind: KeyKind): boolean => {
+    if (kind === "secret") return kindOf(el) !== "identity";
+    return typeOf(el) !== "password" && !(kind === "detail" && isDeclaredIdentity(el));
+  };
+
+  /** One key: the focused field wins unless it is the wrong kind, then the best visible match. */
+  const pickField = (kind: KeyKind, words?: RegExp): Field | undefined => {
+    const wanted = kind === "detail" ? "neutral" : kind;
     if (isFillable(active) && [wanted, "neutral"].includes(kindOf(active))) return active;
     return (
-      (wanted === "secret" ? fields.find((el) => typeOf(el) === "password") : undefined) ??
-      fields.find((el) => kindOf(el) === wanted) ??
+      (kind === "secret" ? fields.find((el) => typeOf(el) === "password") : undefined) ??
+      (kind === "detail"
+        ? fields.find((el) => isSafe(el, kind) && words?.test(metaOf(el)))
+        : fields.find((el) => kindOf(el) === wanted)) ??
       (fields.length === 1 && kindOf(fields[0]) === "neutral" ? fields[0] : undefined)
     );
   };
 
-  const target = fill
-    ? pickField(identityKeyRegex.test(fill.keyName) ? "identity" : "secret")
-    : (pickField("secret") ?? pickField("identity"));
-  if (!target || (fill && doc.location.origin !== fill.origin)) {
-    return notFound;
-  }
-
-  const summary: TargetFieldSummary = {
-    found: true,
-    label: describeField(target),
-    inputType: typeOf(target),
-    isFocused: target === active,
+  /** A group: focus is ignored, each field is used once, and a key without a clear field is left out. */
+  const matchGroup = (names: string[]): Map<string, Field> => {
+    const matched = new Map<string, Field>();
+    const free = fields.filter((el) => !["search", "textarea"].includes(typeOf(el)) && !/search/i.test(metaOf(el)));
+    const claim = (name: string, el: Field | undefined): void => {
+      if (!el) return;
+      matched.set(name, el);
+      free.splice(free.indexOf(el), 1);
+    };
+    // Details first: their words are specific, while `login` or `user` also appears in `login_org` or `user-region`.
+    const detailsFirst = [
+      ...names.filter((name) => roleOf(name).kind === "detail"),
+      ...names.filter((name) => roleOf(name).kind !== "detail"),
+    ];
+    for (const name of detailsFirst) {
+      const { field, kind } = roleOf(name);
+      claim(
+        name,
+        free.find((el) => isSafe(el, kind) && field.test(metaOf(el))),
+      );
+    }
+    // Second pass: a username box that takes an email, and a password box with an unusual label.
+    for (const name of names.filter((entry) => !matched.has(entry))) {
+      const { kind, field } = roleOf(name);
+      if (kind === "identity" && !names.some((entry) => matched.has(entry) && roleOf(entry).kind === "identity")) {
+        claim(
+          name,
+          free.find((el) => kindOf(el) === "identity"),
+        );
+      } else if (field.test("password")) {
+        claim(
+          name,
+          free.find((el) => typeOf(el) === "password"),
+        );
+      }
+    }
+    return matched;
   };
-  if (!fill) {
-    return summary;
+
+  if (!request) {
+    const likely = pickField("secret") ?? pickField("identity");
+    return likely ? [{ keyName: "", ...summarize(likely) }] : [];
+  }
+  if (doc.location.origin !== request.origin) {
+    return [];
   }
 
-  const view = target.ownerDocument.defaultView ?? window;
-  const proto = typeOf(target) === "textarea" ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
-  target.focus();
-  // The native setter bypasses framework overrides on the element, so React sees a changed value on `input`.
-  Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, fill.value);
-  // `composed` lets listeners outside a shadow root see the events, as they do for real typing.
-  target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-  target.dispatchEvent(new Event("change", { bubbles: true }));
-  // The popup holds window focus, so the page gets no blur of its own. Forms that validate or commit on blur need one.
-  target.dispatchEvent(new Event("blur", { composed: true }));
-  target.dispatchEvent(new Event("focusout", { bubbles: true, composed: true }));
+  const targets = request.group
+    ? matchGroup(request.keys.map((key) => key.name))
+    : new Map(
+        request.keys.flatMap(({ name }) => {
+          const { kind, field } = roleOf(name);
+          const el = pickField(kind, field);
+          return el ? [[name, el] as const] : [];
+        }),
+      );
+  // Describe before writing: a page may re-render its labels as soon as the first value lands.
+  const matches = [...targets].map(([keyName, el]) => ({ keyName, ...summarize(el) }));
+  for (const { name, value } of request.keys) {
+    const target = targets.get(name);
+    if (target && value !== undefined) writeValue(target, value);
+  }
+  return matches;
 
-  // Brief emerald confirmation ring that restores inline style cleanly.
-  const { outline, outlineOffset } = target.style;
-  target.style.outline = "2px solid #16a34a";
-  target.style.outlineOffset = "1px";
-  view.setTimeout(() => {
-    target.style.outline = outline;
-    target.style.outlineOffset = outlineOffset;
-  }, 1100);
+  function writeValue(target: Field, value: string): void {
+    const view = target.ownerDocument.defaultView ?? window;
+    const proto = typeOf(target) === "textarea" ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
+    target.focus();
+    // The native setter bypasses framework overrides on the element, so React sees a changed value on `input`.
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, value);
+    // `composed` lets listeners outside a shadow root see the events, as they do for real typing.
+    target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    // The popup holds window focus, so the page gets no blur of its own. Forms that validate or commit on blur need one.
+    target.dispatchEvent(new Event("blur", { composed: true }));
+    target.dispatchEvent(new Event("focusout", { bubbles: true, composed: true }));
 
-  return summary;
+    // Brief emerald confirmation ring that restores inline style cleanly.
+    const { outline, outlineOffset } = target.style;
+    target.style.outline = "2px solid #16a34a";
+    target.style.outlineOffset = "1px";
+    view.setTimeout(() => {
+      target.style.outline = outline;
+      target.style.outlineOffset = outlineOffset;
+    }, 1100);
+  }
 }

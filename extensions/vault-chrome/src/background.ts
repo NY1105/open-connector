@@ -1,13 +1,15 @@
+import type { FieldMatch, FieldRequest } from "./dom-filler.ts";
 import type {
   BackgroundRequest,
   CopyKeyResult,
-  FillKeyResult,
+  FillKeysResult,
   PopupState,
   SettingsResponse,
   TargetFieldSummary,
+  VaultKeyIdentity,
 } from "./types.ts";
 
-import { injectedTargetField } from "./dom-filler.ts";
+import { injectedFillFields } from "./dom-filler.ts";
 import { matchAllowedDomain, parseTabLocation } from "./domains.ts";
 import {
   addAllowedDomain,
@@ -43,8 +45,8 @@ async function handleBackgroundRequest(request: BackgroundRequest): Promise<unkn
   switch (request.type) {
     case "GET_POPUP_STATE":
       return getPopupState(request.tabId);
-    case "FILL_KEY":
-      return fillKeyInTab(request.tabId, request.hostname, request.key);
+    case "FILL_KEYS":
+      return fillKeysInTab(request.tabId, request.hostname, request.keys);
     case "COPY_KEY":
       return copyKeyOnDemand(request.key);
     case "ADD_ALLOWED_DOMAIN":
@@ -199,22 +201,27 @@ async function getPopupState(explicitTabId?: number): Promise<PopupState> {
 
 async function inspectTabTargetField(tabId: number): Promise<TargetFieldSummary | null> {
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: injectedTargetField,
-      args: [null],
-    });
-    return results[0]?.result ?? null;
+    return (await runInTab(tabId, null))[0] ?? null;
   } catch {
     return null;
   }
 }
 
-async function fillKeyInTab(
+async function runInTab(tabId: number, request: FieldRequest | null): Promise<FieldMatch[]> {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: injectedFillFields,
+    args: [request],
+  });
+  return results[0]?.result ?? [];
+}
+
+/** Fill one key, or every member of a credential group that has a visible field on the page. */
+async function fillKeysInTab(
   tabId: number,
   expectedHostname: string,
-  key: { scope: "personal" | "work"; folder: string; name: string },
-): Promise<FillKeyResult> {
+  keys: VaultKeyIdentity[],
+): Promise<FillKeysResult> {
   const [settings, token, tab] = await Promise.all([loadSettings(), loadSessionToken(), resolveTargetTab(tabId)]);
   if (!tab) {
     return { ok: false, code: "no_active_tab", message: "Active tab is no longer available." };
@@ -239,34 +246,34 @@ async function fillKeyInTab(
     };
   }
 
-  const reveal = await revealVaultSecret({ vaultOrigin: settings.vaultOrigin, bearerToken: token }, key);
-  if (!reveal.ok) {
-    return {
-      ok: false,
-      code: reveal.code,
-      message: reveal.message,
-    };
-  }
-
+  const group = keys.length > 1;
+  const origin = location.origin;
   try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: injectedTargetField,
-      args: [{ keyName: key.name, value: reveal.secret.value, origin: location.origin }],
-    });
+    // Match first, so only keys that have a field on this page are ever decrypted.
+    const matches = await runInTab(tab.id, { origin, group, keys: keys.map(({ name }) => ({ name })) });
+    const matchedNames = new Set(matches.map((match) => match.keyName));
+    const matchedKeys = keys.filter((key) => matchedNames.has(key.name));
 
-    const result = results[0]?.result;
-    if (!result?.found) {
+    const reveals = await Promise.all(
+      matchedKeys.map((key) => revealVaultSecret({ vaultOrigin: settings.vaultOrigin, bearerToken: token }, key)),
+    );
+    const values: { name: string; value: string }[] = [];
+    for (const [index, reveal] of reveals.entries()) {
+      if (!reveal.ok) {
+        return { ok: false, code: reveal.code, message: reveal.message };
+      }
+      values.push({ name: matchedKeys[index].name, value: reveal.secret.value });
+    }
+
+    const written = values.length > 0 ? await runInTab(tab.id, { origin, group, keys: values }) : [];
+    if (written.length === 0) {
       return {
         ok: false,
         code: "no_target_input",
-        message: `No field for ${key.name} on this page.`,
+        message: `No field for ${keys.map((key) => key.name).join(", ")} on this page.`,
       };
     }
-    return {
-      ok: true,
-      fieldLabel: result.label,
-    };
+    return { ok: true, filled: written.map((match) => ({ name: match.keyName, fieldLabel: match.label })) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to access page input.";
     return {

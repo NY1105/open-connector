@@ -2,7 +2,7 @@ import type { ChromeStorageArea } from "./chrome-types.ts";
 import type { VaultKeyMetadata } from "./types.ts";
 
 import { describe, expect, it, vi } from "vitest";
-import { injectedTargetField } from "./dom-filler.ts";
+import { injectedFillFields } from "./dom-filler.ts";
 import {
   DEFAULT_ALLOWED_DOMAINS,
   matchAllowedDomain,
@@ -11,6 +11,7 @@ import {
   parseTabLocation,
   sanitizeAllowedDomains,
 } from "./domains.ts";
+import { buildCredentialGroups } from "./groups.ts";
 import { extractHostTokens, rankVaultKeys } from "./ranking.ts";
 import {
   clearSessionToken,
@@ -572,9 +573,22 @@ describe("DOM input detection and filling", () => {
     }
   }
 
-  const inspect = (doc: FakeDocument) => injectedTargetField(null, doc as unknown as Document);
-  const fill = (doc: FakeDocument, keyName: string, value: string, expectedOrigin = origin) =>
-    injectedTargetField({ keyName, value, origin: expectedOrigin }, doc as unknown as Document);
+  const notFound = { found: false };
+  const inspect = (doc: FakeDocument) => injectedFillFields(null, doc as unknown as Document)[0] ?? notFound;
+  const fill = (doc: FakeDocument, name: string, value: string, expectedOrigin = origin) =>
+    injectedFillFields(
+      { origin: expectedOrigin, group: false, keys: [{ name, value }] },
+      doc as unknown as Document,
+    )[0] ?? notFound;
+  /** Fill a group where each value is `<name>-value`. Returns the names that found a field. */
+  const fillGroup = (doc: FakeDocument, names: string[], expectedOrigin = origin) =>
+    injectedFillFields(
+      { origin: expectedOrigin, group: true, keys: names.map((name) => ({ name, value: `${name}-value` })) },
+      doc as unknown as Document,
+    )
+      .map((match) => match.keyName)
+      .sort();
+  const input = (doc: FakeDocument, attrs: Record<string, string>) => new FakeElement(doc, "input", attrs);
 
   function createLoginForm() {
     const doc = new FakeDocument();
@@ -591,9 +605,9 @@ describe("DOM input detection and filling", () => {
     const tokenInput = new FakeElement(doc, "input", { type: "password", placeholder: "KPI Wall Token" });
 
     const expected = { found: true, label: "KPI Wall Token", inputType: "password", isFocused: false };
-    expect(inspect(doc)).toEqual(expected);
+    expect(inspect(doc)).toMatchObject(expected);
     expect(tokenInput.value).toBe("");
-    expect(fill(doc, "KPI_WALL_TOKEN", "fake-kpi-secret-999")).toEqual(expected);
+    expect(fill(doc, "KPI_WALL_TOKEN", "fake-kpi-secret-999")).toMatchObject(expected);
     expect(tokenInput.value).toBe("fake-kpi-secret-999");
     expect(hiddenToken.value).toBe("");
     expect(tokenInput.events).toEqual(["input", "change", "blur", "focusout"]);
@@ -648,5 +662,125 @@ describe("DOM input detection and filling", () => {
     const { doc, password } = createLoginForm();
     expect(fill(doc, "OWNER_PASSWORD", "fake-pass", "https://github.com").found).toBe(false);
     expect(password.value).toBe("");
+  });
+
+  it("fills every field of a 2-key group at once, whatever has focus", () => {
+    const { doc, email, password } = createLoginForm();
+    password.focus();
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual(["OWNER_EMAIL", "OWNER_PASSWORD"]);
+    expect([email.value, password.value]).toEqual(["OWNER_EMAIL-value", "OWNER_PASSWORD-value"]);
+  });
+
+  it("fills a 4-key group by field meaning and leaves unrelated fields alone", () => {
+    const doc = new FakeDocument();
+    const search = input(doc, { type: "search", placeholder: "Search users by email" });
+    const org = input(doc, { name: "login_org", placeholder: "Organization" });
+    const user = input(doc, { name: "login_user" });
+    const password = input(doc, { type: "password", name: "password" });
+    const apiKey = input(doc, { type: "password", name: "api_key" });
+    const promo = input(doc, { name: "promo_code" });
+    fillGroup(doc, ["EMAIL", "PASSWORD", "ORG_SLUG", "API_KEY"]);
+    expect([org, user, password, apiKey, search, promo].map((el) => el.value)).toEqual([
+      "ORG_SLUG-value",
+      "EMAIL-value",
+      "PASSWORD-value",
+      "API_KEY-value",
+      "",
+      "",
+    ]);
+  });
+
+  it("fills only the visible step of a multi-step login, then the next one", () => {
+    const { doc, email, password } = createLoginForm();
+    const names = ["OWNER_EMAIL", "OWNER_PASSWORD"];
+    password.hidden = true;
+    expect(fillGroup(doc, names)).toEqual(["OWNER_EMAIL"]);
+    expect(password.value).toBe("");
+
+    email.hidden = true;
+    password.hidden = false;
+    expect(fillGroup(doc, names)).toEqual(["OWNER_PASSWORD"]);
+    expect([email.value, password.value]).toEqual(["OWNER_EMAIL-value", "OWNER_PASSWORD-value"]);
+  });
+
+  it("matches a group without values first, and writes nothing", () => {
+    const { doc, email, password } = createLoginForm();
+    const keys = [{ name: "OWNER_EMAIL" }, { name: "OWNER_PASSWORD" }];
+    expect(injectedFillFields({ origin, group: true, keys }, doc as unknown as Document)).toHaveLength(2);
+    expect([email, password].flatMap((el) => [el.value, ...el.events])).toEqual(["", ""]);
+  });
+
+  it("puts no group value into a neutral field, a code field, or a page on another origin", () => {
+    const doc = new FakeDocument();
+    const fields = [input(doc, { name: "q" }), input(doc, { name: "otp", autocomplete: "one-time-code" })];
+    fields[0].focus();
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD", "owner:--"])).toEqual([]);
+
+    const login = createLoginForm();
+    expect(fillGroup(login.doc, ["OWNER_EMAIL", "OWNER_PASSWORD"], "https://github.com")).toEqual([]);
+    expect([...fields, login.email, login.password].map((el) => el.value).join("")).toBe("");
+  });
+
+  it("puts an organization key into its own field, never into the password box", () => {
+    const { doc, password } = createLoginForm();
+    expect(fill(doc, "ORG_SLUG", "acme").found).toBe(false);
+    const org = input(doc, { name: "workspace" });
+    expect(fill(doc, "ORG_SLUG", "acme").found).toBe(true);
+    expect([org.value, password.value]).toEqual(["acme", ""]);
+  });
+});
+
+describe("credential groups", () => {
+  const key = (folder: string, name: string, scope: "personal" | "work" = "work"): VaultKeyMetadata => ({
+    folder,
+    name,
+    scope,
+    provider: "cloudflare_vault",
+    updated_at: "",
+    hint: "••••",
+  });
+  const summarize = (keys: VaultKeyMetadata[]) =>
+    buildCredentialGroups(keys).map((group) => [group.name, group.roles.join(" + ")]);
+
+  it("pairs sibling keys that share a prefix and leaves unrelated keys alone", () => {
+    const folder = "apps/crm/prod";
+    const names = [
+      "POSTGRES_PASSWORD",
+      "OWNER_PASSWORD",
+      "OWNER_EMAIL",
+      "GAMBI_API_KEY",
+      "DATABASE_URL",
+      "SUPABASE_URL",
+    ];
+    expect(summarize(names.map((name) => key(folder, name)))).toEqual([["OWNER", "Email + Password"]]);
+  });
+
+  it("builds groups of 3 or more, with or without a prefix", () => {
+    expect(
+      summarize([
+        ...["ORG_SLUG", "PASSWORD", "EMAIL", "API_KEY"].map((name) => key("apps/acme", name)),
+        ...["DEMO_ACCOUNT_ID", "DEMO_PASSWORD", "DEMO_USERNAME"].map((name) => key("apps/broker", name)),
+      ]),
+    ).toEqual([
+      ["apps/acme", "Email + Password + API key + Org slug"],
+      ["DEMO", "Account ID + Username + Password"],
+    ]);
+  });
+
+  it("groups any names under an explicit `group:` prefix", () => {
+    const names = ["owner:SHOP_CODE", "owner:PIN", "other:ONLY_ONE", "OWNER_EMAIL"];
+    expect(summarize(names.map((name) => key("apps/shop", name)))).toEqual([["owner", "Pin + Shop code"]]);
+  });
+
+  it("never groups across folders or scopes, nor secrets without an identity", () => {
+    expect(
+      summarize([
+        key("apps/a", "OWNER_EMAIL"),
+        key("apps/b", "OWNER_PASSWORD"),
+        key("apps/a", "OWNER_PASSWORD", "personal"),
+        key("apps/c", "ADMIN_PASSWORD"),
+        key("apps/c", "ADMIN_TOKEN"),
+      ]),
+    ).toEqual([]);
   });
 });

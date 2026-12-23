@@ -74,8 +74,10 @@ export interface PopupState {
   clipboardClearSeconds: number;
 }
 
-export interface FillKeyResult {
+export interface FillKeysResult {
   ok: boolean;
+  /** Keys that were written, with the label of the field each one went into. */
+  filled?: { name: string; fieldLabel: string }[];
   code?:
     | "domain_not_allowed"
     | "no_active_tab"
@@ -85,7 +87,6 @@ export interface FillKeyResult {
     | "permission_denied"
     | "error";
   message?: string;
-  fieldLabel?: string;
 }
 
 export interface CopyKeyResult {
@@ -104,7 +105,7 @@ export interface SettingsResponse {
 
 export type BackgroundRequest =
   | { type: "GET_POPUP_STATE"; tabId?: number }
-  | { type: "FILL_KEY"; tabId: number; hostname: string; key: VaultKeyIdentity }
+  | { type: "FILL_KEYS"; tabId: number; hostname: string; keys: VaultKeyIdentity[] }
   | { type: "COPY_KEY"; key: VaultKeyIdentity }
   | { type: "ADD_ALLOWED_DOMAIN"; pattern: string }
   | { type: "TOGGLE_PIN_KEY"; hostname: string; keyId: string }
