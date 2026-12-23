@@ -23,8 +23,8 @@ export interface FieldMatch extends TargetFieldSummary {
  */
 export function injectedFillFields(request: FieldRequest | null, doc: Document = document): FieldMatch[] {
   type Field = HTMLInputElement | HTMLTextAreaElement;
-  type FieldKind = "secret" | "identity" | "neutral";
-  type KeyKind = "secret" | "identity" | "detail";
+  type FieldKind = "password" | "token" | "identity" | "freeText" | "neutral";
+  type KeyKind = "password" | "token" | "identity" | "detail";
 
   const blockedTypes = new Set([
     "hidden",
@@ -43,23 +43,32 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     "time",
     "week",
   ]);
-  const secretHintRegex =
-    /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
-  const identityHintRegex = /(e-?mail|user[-_\s]?(name|id)|login)/i;
-  /** Key role -> the words a field uses to ask for it. The first match wins. */
+  // Every pattern below runs on `wordsOf`: lower-case words split by single spaces, so `passport` is never `pass`.
+  const freeTextWords = /\b(search|query|filter|comments?|message|notes?|reply|feedback|chat|bio|description)\b/;
+  const nameWords = /user ?name|e ?mail|\bhandle\b/;
+  const tokenWords =
+    /\b(tokens?|secret|bearer|credentials?|apikey|(api|owner|access|private|secret|service|license|auth|signing) key)\b/;
+  /** A token's metadata, such as "Token name" or "Access key ID", is not the token. */
+  const tokenDetailWords = /\b(name|id|title|label|expir\w*)\b/;
+  const accountWords = /\b(user|account|login)\b/;
+
+  /** Key role -> the words a field uses to ask for it. The first match wins, so passwords are never misread. */
   const keyRoles: { key: RegExp; field: RegExp; kind: KeyKind }[] = [
-    { key: /mail$/i, field: /e-?mail/i, kind: "identity" },
-    { key: /(user_?name|user_id|user|login)$/i, field: /user|login/i, kind: "identity" },
-    { key: /pass(word|code|phrase)$/i, field: /pass/i, kind: "secret" },
-    { key: /account(_s?id)?$/i, field: /account/i, kind: "detail" },
+    {
+      key: /password|passwd|passcode|passphrase|pwd|(^|[^a-z])(pass|pin)([^a-z]|$)/i,
+      field: /\bpass(word|wd|code|phrase)?\b/,
+      kind: "password",
+    },
+    { key: /mail$/i, field: /e ?mail/, kind: "identity" },
+    { key: /(user_?name|user_id|user|login)$/i, field: /user ?name|\b(user|login|handle)\b/, kind: "identity" },
+    { key: /account(_s?id)?$/i, field: /\baccount\b/, kind: "detail" },
     {
       key: /(org|organization|tenant|workspace|team|company)(_(id|slug|name))?$|subdomain$/i,
-      field: /\b(org|organi[sz]ation|tenant|workspace|team|company|subdomain)/i,
+      field: /\b(org|organi[sz]ation|tenant|workspace|team|company|subdomain)\b/,
       kind: "detail",
     },
-    { key: /region$/i, field: /region/i, kind: "detail" },
-    { key: /project_(id|ref)$/i, field: /project/i, kind: "detail" },
-    { key: /(token|key|secret)$/i, field: /token|key|secret/i, kind: "secret" },
+    { key: /region$/i, field: /\bregion\b/, kind: "detail" },
+    { key: /project_(id|ref)$/i, field: /\bproject\b/, kind: "detail" },
   ];
 
   const typeOf = (el: Field): string =>
@@ -108,26 +117,41 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     );
   };
 
-  /** Everything a field says about itself, for matching by words. */
-  const metaOf = (el: Field): string =>
-    [
-      el.getAttribute("name"),
-      el.id,
-      el.getAttribute("placeholder"),
-      el.getAttribute("autocomplete"),
-      describeField(el),
-    ].join(" ");
+  const toWords = (text: string): string =>
+    text
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/[^a-zA-Z0-9]+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  /** Everything a field says about itself, as words. */
+  const wordsOf = (el: Field): string =>
+    toWords(
+      [
+        el.getAttribute("name"),
+        el.id,
+        el.getAttribute("placeholder"),
+        el.getAttribute("autocomplete"),
+        describeField(el),
+      ].join(" "),
+    );
 
   /** The page itself declares this as the username/email box. */
   const isDeclaredIdentity = (el: Field): boolean =>
     typeOf(el) === "email" || /\b(username|email)\b/i.test(el.getAttribute("autocomplete") ?? "");
 
+  /**
+   * Only `type="password"` counts as a password box. Among readable fields, search/comment and username/email
+   * words beat token words. `user` and `account` alone do not: `user[api_key]` still asks for a key.
+   */
   const kindOf = (el: Field): FieldKind => {
-    if (typeOf(el) === "password") return "secret";
+    if (typeOf(el) === "password") return "password";
     if (isDeclaredIdentity(el)) return "identity";
-    const meta = metaOf(el);
-    if (secretHintRegex.test(meta)) return "secret";
-    return identityHintRegex.test(meta) ? "identity" : "neutral";
+    const words = wordsOf(el);
+    if (typeOf(el) === "search" || freeTextWords.test(words)) return "freeText";
+    if (nameWords.test(words)) return "identity";
+    if (tokenWords.test(words) && !tokenDetailWords.test(words)) return "token";
+    return accountWords.test(words) ? "identity" : "neutral";
   };
 
   const active = deepActiveElement();
@@ -140,80 +164,92 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     isFocused: el === active,
   });
 
-  const roleOf = (keyName: string): { field: RegExp; kind: KeyKind } =>
-    keyRoles.find((role) => role.key.test(keyName)) ?? {
-      // An unknown name in an explicit group (`owner:SHOP_CODE`) matches a field that uses the same words.
-      field: new RegExp(
-        keyName
-          .replace(/^.*:/, "")
-          .split(/[^a-z0-9]+/i)
-          .filter(Boolean)
-          .join("[^a-z0-9]*") || "(?!)",
-        "i",
-      ),
-      kind: "secret",
-    };
-
-  /** A secret never goes into a readable username/email box, and nothing else goes into a password box. */
-  const isSafe = (el: Field, kind: KeyKind): boolean => {
-    if (kind === "secret") return kindOf(el) !== "identity";
-    return typeOf(el) !== "password" && !(kind === "detail" && isDeclaredIdentity(el));
+  const roleOf = (keyName: string): { field: RegExp; kind: KeyKind } => {
+    // Any other name is a token. It also matches a field labelled with the same words (`shop:SHOP_CODE`).
+    const ownWords = toWords(keyName.replace(/^.*:/, ""));
+    return (
+      keyRoles.find((role) => role.key.test(keyName)) ?? {
+        field: ownWords ? new RegExp(`\\b${ownWords}\\b`) : /(?!)/,
+        kind: "token",
+      }
+    );
   };
 
-  /** One key: the focused field wins unless it is the wrong kind, then the best visible match. */
-  const pickField = (kind: KeyKind, words?: RegExp): Field | undefined => {
-    const wanted = kind === "detail" ? "neutral" : kind;
-    if (isFillable(active) && [wanted, "neutral"].includes(kindOf(active))) return active;
-    return (
-      (kind === "secret" ? fields.find((el) => typeOf(el) === "password") : undefined) ??
-      (kind === "detail"
-        ? fields.find((el) => isSafe(el, kind) && words?.test(metaOf(el)))
-        : fields.find((el) => kindOf(el) === wanted)) ??
-      (fields.length === 1 && kindOf(fields[0]) === "neutral" ? fields[0] : undefined)
-    );
+  /**
+   * Hard boundary for every fill, focused or not. A password goes only into `type="password"`. A token goes only
+   * there or into a field that asks for it by name. Nothing goes into search or comment boxes.
+   */
+  const accepts = (el: Field, { field, kind }: { field: RegExp; kind: KeyKind }): boolean => {
+    const fieldKind = kindOf(el);
+    switch (kind) {
+      case "password":
+        return fieldKind === "password";
+      case "token":
+        return ["password", "token"].includes(fieldKind) || (fieldKind === "neutral" && field.test(wordsOf(el)));
+      case "identity":
+        return ["identity", "neutral"].includes(fieldKind);
+      case "detail":
+        return ["identity", "neutral"].includes(fieldKind) && !isDeclaredIdentity(el);
+    }
+  };
+
+  const asksForToken = (el: Field): boolean => tokenWords.test(wordsOf(el));
+
+  /** One key: the focused field if it accepts the key, else the best visible match. */
+  const pickField = (keyName: string): Field | undefined => {
+    const role = roleOf(keyName);
+    const usable = fields.filter((el) => accepts(el, role));
+    const focused = usable.find((el) => el === active);
+    if (focused) return focused;
+    switch (role.kind) {
+      case "password":
+        return usable.find((el) => !asksForToken(el)) ?? usable[0];
+      case "token":
+        return usable.find((el) => role.field.test(wordsOf(el))) ?? usable.find(asksForToken) ?? usable[0];
+      case "identity":
+        return (
+          usable.find((el) => role.field.test(wordsOf(el))) ??
+          usable.find((el) => kindOf(el) === "identity") ??
+          (fields.length === 1 ? usable[0] : undefined)
+        );
+      case "detail":
+        return usable.find((el) => role.field.test(wordsOf(el))) ?? (fields.length === 1 ? usable[0] : undefined);
+    }
   };
 
   /** A group: focus is ignored, each field is used once, and a key without a clear field is left out. */
   const matchGroup = (names: string[]): Map<string, Field> => {
     const matched = new Map<string, Field>();
-    const free = fields.filter((el) => !["search", "textarea"].includes(typeOf(el)) && !/search/i.test(metaOf(el)));
-    const claim = (name: string, el: Field | undefined): void => {
-      if (!el) return;
-      matched.set(name, el);
-      free.splice(free.indexOf(el), 1);
-    };
-    // Details first: their words are specific, while `login` or `user` also appears in `login_org` or `user-region`.
-    const detailsFirst = [
-      ...names.filter((name) => roleOf(name).kind === "detail"),
-      ...names.filter((name) => roleOf(name).kind !== "detail"),
-    ];
-    for (const name of detailsFirst) {
-      const { field, kind } = roleOf(name);
-      claim(
-        name,
-        free.find((el) => isSafe(el, kind) && field.test(metaOf(el))),
-      );
-    }
-    // Second pass: a username box that takes an email, and a password box with an unusual label.
-    for (const name of names.filter((entry) => !matched.has(entry))) {
-      const { kind, field } = roleOf(name);
-      if (kind === "identity" && !names.some((entry) => matched.has(entry) && roleOf(entry).kind === "identity")) {
-        claim(
-          name,
-          free.find((el) => kindOf(el) === "identity"),
+    const claim = (kind: KeyKind, isClear: (el: Field, words: RegExp) => boolean): void => {
+      for (const name of names) {
+        const role = roleOf(name);
+        if (role.kind !== kind || matched.has(name)) continue;
+        const el = fields.find(
+          (field) => ![...matched.values()].includes(field) && accepts(field, role) && isClear(field, role.field),
         );
-      } else if (field.test("password")) {
-        claim(
-          name,
-          free.find((el) => typeOf(el) === "password"),
-        );
+        if (el) matched.set(name, el);
       }
+    };
+    const byWords = (el: Field, words: RegExp): boolean => words.test(wordsOf(el));
+    // Most specific words first: `login` also appears in `login_org`.
+    claim("detail", byWords);
+    claim("identity", byWords);
+    // One box that takes either a username or an email.
+    const hasIdentity = (): boolean => [...matched.keys()].some((name) => roleOf(name).kind === "identity");
+    claim("identity", (el) => !hasIdentity() && kindOf(el) === "identity");
+    claim("token", byWords);
+    claim("token", asksForToken);
+    claim("password", (el) => !asksForToken(el));
+    claim("password", () => true);
+    // Some logins take an API token in the password box.
+    if (!names.some((name) => roleOf(name).kind === "password")) {
+      claim("token", () => true);
     }
     return matched;
   };
 
   if (!request) {
-    const likely = pickField("secret") ?? pickField("identity");
+    const likely = pickField("TOKEN") ?? pickField("LOGIN");
     return likely ? [{ keyName: "", ...summarize(likely) }] : [];
   }
   if (doc.location.origin !== request.origin) {
@@ -224,8 +260,7 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     ? matchGroup(request.keys.map((key) => key.name))
     : new Map(
         request.keys.flatMap(({ name }) => {
-          const { kind, field } = roleOf(name);
-          const el = pickField(kind, field);
+          const el = pickField(name);
           return el ? [[name, el] as const] : [];
         }),
       );

@@ -597,7 +597,7 @@ describe("DOM input detection and filling", () => {
     return { doc, email, password };
   }
 
-  it("prefers a focused neutral input, else the visible password field, and dispatches the events forms listen to", () => {
+  it("fills the visible password field over a focused search box, and dispatches the events forms listen to", () => {
     const doc = new FakeDocument();
     const searchBox = new FakeElement(doc, "input", { type: "text", name: "q", placeholder: "Search" });
     const hiddenToken = new FakeElement(doc, "input", { type: "password", name: "hidden_pass" });
@@ -613,9 +613,9 @@ describe("DOM input detection and filling", () => {
     expect(tokenInput.events).toEqual(["input", "change", "blur", "focusout"]);
 
     searchBox.focus();
-    expect(inspect(doc)).toMatchObject({ label: "Search", isFocused: true });
-    fill(doc, "KPI_WALL_TOKEN", "focused-val-123");
-    expect(searchBox.value).toBe("focused-val-123");
+    expect(inspect(doc)).toMatchObject({ label: "KPI Wall Token", isFocused: false });
+    fill(doc, "KPI_WALL_TOKEN", "second-fill");
+    expect([searchBox.value, tokenInput.value]).toEqual(["", "second-fill"]);
   });
 
   it("fills a multi-field login in either order, whatever has focus", () => {
@@ -663,6 +663,75 @@ describe("DOM input detection and filling", () => {
     expect(fill(doc, "OWNER_PASSWORD", "fake-pass", "https://github.com").found).toBe(false);
     expect(password.value).toBe("");
   });
+
+  const readableFields: [string, string, Record<string, string>][] = [
+    ["auth[username]", "input", { name: "auth[username]" }],
+    ["passport_username", "input", { name: "passport_username" }],
+    ["passportNumber", "input", { name: "passportNumber" }],
+    ["search type", "input", { type: "search", name: "q" }],
+    ["search text", "input", { name: "q", placeholder: "Search" }],
+    ["unlabelled text", "input", { name: "q" }],
+    ["comment", "textarea", { name: "comment", placeholder: "Comment on this login token" }],
+    ["Account", "input", { placeholder: "Account" }],
+    ["account_login", "input", { name: "account_login" }],
+    ["userEmail", "input", { name: "authUserEmail" }],
+    ["handle", "input", { name: "auth_handle" }],
+    ["one-time code", "input", { name: "otp", autocomplete: "one-time-code" }],
+    ["token name", "input", { placeholder: "Token name" }],
+  ];
+
+  it.each(readableFields)("never writes a password or token into a focused readable field: %s", (_, tag, attrs) => {
+    for (const keyName of [
+      "OWNER_PASSWORD",
+      "DB_PASSWD",
+      "SMTP_PWD",
+      "PASSWORD_OLD",
+      "adminPassword",
+      "API_KEY",
+      "GITHUB_PAT",
+    ]) {
+      const doc = new FakeDocument();
+      const readable = new FakeElement(doc, tag, attrs);
+      readable.focus();
+      expect(fill(doc, keyName, "fake-secret").found).toBe(false);
+      expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([]);
+
+      // With a password box next to it, the value goes there instead.
+      const password = input(doc, { type: "password" });
+      readable.focus();
+      expect(fill(doc, keyName, "fake-secret").found).toBe(true);
+      expect([readable.value, password.value]).toEqual(["", "fake-secret"]);
+    }
+  });
+
+  it("never writes a password into a readable field that asks for a password or a token", () => {
+    const doc = new FakeDocument();
+    const fields = [input(doc, { name: "password" }), input(doc, { name: "api_token" })];
+    for (const field of fields) {
+      field.focus();
+      expect(fill(doc, "OWNER_PASSWORD", "fake-secret").found).toBe(false);
+    }
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual([]);
+    expect(fields.map((el) => el.value)).toEqual(["", ""]);
+  });
+
+  it.each([
+    ["API_KEY", "input", { placeholder: "API key" }],
+    ["GITHUB_TOKEN", "input", { name: "user[auth_token]" }],
+    ["OPENROUTER_API_KEY", "input", { name: "accountApiKey" }],
+    ["STRIPE_SECRET_KEY", "textarea", { placeholder: "Paste your secret key" }],
+    ["SHOP_CODE", "input", { placeholder: "Shop code" }],
+  ] as [string, string, Record<string, string>][])(
+    "still fills %s into a field that asks for it",
+    (keyName, tag, attrs) => {
+      const doc = new FakeDocument();
+      const search = input(doc, { type: "search" });
+      const target = new FakeElement(doc, tag, attrs);
+      search.focus();
+      expect(fill(doc, keyName, "fake-key").found).toBe(true);
+      expect([search.value, target.value]).toEqual(["", "fake-key"]);
+    },
+  );
 
   it("fills every field of a 2-key group at once, whatever has focus", () => {
     const { doc, email, password } = createLoginForm();

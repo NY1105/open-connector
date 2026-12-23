@@ -132,7 +132,7 @@ const mockKeys = [
     updated_at: "2026-12-17T06:49:46Z",
     hint: "••••",
   })),
-  ...["GITHUB_USERNAME", "GITHUB_PASSWORD"].map((name) => ({
+  ...["GITHUB_USERNAME", "GITHUB_PASSWORD", "GITHUB_PAT"].map((name) => ({
     name,
     scope: "personal",
     folder: "dev/github",
@@ -240,7 +240,7 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
   if (url.pathname === "/leak") {
     crossOriginInputs.push(url.search);
   }
-  const sitePage = renderKnownSitePage(host, url.pathname);
+  const sitePage = renderKnownSitePage(host, url.pathname + url.search);
   if (sitePage) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(sitePage);
@@ -502,6 +502,37 @@ try {
   await steps.close();
   console.log("[e2e] PASS: credential groups fill 2 keys, 3 keys and a two-step login");
 
+  // 8. A password or token must never land in a readable field, even when that field has focus.
+  for (const withPassword of [false, true]) {
+    const site = await openSite("github.com", withPassword ? "/readable?password" : "/readable");
+    const names = await site.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>(".readable")].map((el) => el.id),
+    );
+    assertEqual(names.length, 6, "Readable fixture fields");
+    for (const id of names) {
+      await site.page.evaluate((fieldId: string) => document.getElementById(fieldId)!.focus(), id);
+      for (const keyName of ["GITHUB_PASSWORD", "GITHUB_PAT"]) {
+        await fillKey(site.popup, keyName, withPassword ? "ok" : "warn");
+        const values = await site.page.evaluate(() => ({
+          readable: [...document.querySelectorAll<HTMLInputElement>(".readable")].map((el) => el.value).join(""),
+          password: document.querySelector<HTMLInputElement>("[type=password]")?.value ?? "",
+        }));
+        assert(values.readable === "", `${keyName} leaked into a readable field while #${id} had focus`);
+        assertEqual(values.password, withPassword ? TEST_SECRET_VALUE : "", `${keyName} password box, #${id} focused`);
+        await site.page.evaluate(() => {
+          const box = document.querySelector<HTMLInputElement>("[type=password]");
+          if (box) box.value = "";
+        });
+      }
+    }
+    await site.close();
+  }
+  const consolePage = await openSite("github.com", "/console");
+  await fillKey(consolePage.popup, "GITHUB_PAT", "ok");
+  assertEqual(await readInputs(consolePage.page), `q=|token_name=|api_key=${TEST_SECRET_VALUE}`, "Console key field");
+  await consolePage.close();
+  console.log("[e2e] PASS: secrets never enter readable fields, and a labelled console key field still fills");
+
   for (const path of ["/shadow", "/iframe"]) {
     const site = await openSite("supabase.com", path);
     await fillKey(site.popup, "SUPABASE_ACCESS_TOKEN", "ok");
@@ -751,6 +782,18 @@ function renderKnownSitePage(host: string, path: string): string | null {
   switch (path) {
     case "/login":
       return page(`<div id="root"></div><script>${reactLoginScript}</script>`);
+    case "/readable":
+    case "/readable?password":
+      return page(`<input class="readable" id="auth-username" name="auth[username]" />
+        <input class="readable" id="passport" name="passport_username" />
+        <input class="readable" id="search" type="search" name="q" />
+        <input class="readable" id="text-search" placeholder="Search" />
+        <textarea class="readable" id="comment" placeholder="Comment"></textarea>
+        <label>Account <input class="readable" id="acct" /></label>
+        ${path.endsWith("password") ? '<input type="password" />' : ""}`);
+    case "/console":
+      return page(`<input type="search" name="q" autofocus /><input name="token_name" placeholder="Token name" />
+        <input name="api_key" placeholder="API key" />`);
     case "/org-login":
       return page(`<input name="org" placeholder="Workspace" /><input name="email" type="email" />
         <input name="password" type="password" /><input name="coupon" placeholder="Coupon code" />`);
