@@ -733,6 +733,48 @@ describe("DOM input detection and filling", () => {
     },
   );
 
+  it.each([
+    ["TOKEN", "Token name"],
+    ["acme:TOKEN", "Token name"],
+    ["API_KEY", "API key name"],
+    ["API_KEY", "API key label"],
+    ["SECRET", "Secret name"],
+    ["SECRET", "Secret title"],
+    ["TOKEN", "Token identifier"],
+    ["ACCESS_KEY", "Access key ID"],
+  ])("never writes %s into the readable field %s", (keyName, label) => {
+    const doc = new FakeDocument();
+    const readable = input(doc, { placeholder: label });
+    readable.focus();
+    expect(fill(doc, keyName, "fake-secret").found).toBe(false);
+    expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([]);
+
+    const real = input(doc, { name: "api_key" });
+    expect(fill(doc, keyName, "fake-secret").found).toBe(true);
+    expect([readable.value, real.value]).toEqual(["", "fake-secret"]);
+    expect(fillGroup(doc, [keyName, "OWNER_REGION"])).toEqual([keyName]);
+    expect([readable.value, real.value]).toEqual(["", `${keyName}-value`]);
+  });
+
+  it("fills ACCESS_KEY_ID into its own field, next to the secret key", () => {
+    for (const focusFirst of [true, false]) {
+      const doc = new FakeDocument();
+      const id = input(doc, { placeholder: "Access key ID" });
+      const secret = input(doc, { type: "password", placeholder: "Secret access key" });
+      if (focusFirst) id.focus();
+      fill(doc, "AWS_SECRET_ACCESS_KEY", "fake-secret");
+      fill(doc, "ACCESS_KEY_ID", "fake-id");
+      expect([id.value, secret.value]).toEqual(["fake-id", "fake-secret"]);
+    }
+  });
+
+  it("fills a plain `identifier` login step from a group", () => {
+    const doc = new FakeDocument();
+    const identifier = input(doc, { name: "identifier" });
+    expect(fillGroup(doc, ["OWNER_EMAIL", "OWNER_PASSWORD"])).toEqual(["OWNER_EMAIL"]);
+    expect(identifier.value).toBe("OWNER_EMAIL-value");
+  });
+
   it("fills every field of a 2-key group at once, whatever has focus", () => {
     const { doc, email, password } = createLoginForm();
     password.focus();

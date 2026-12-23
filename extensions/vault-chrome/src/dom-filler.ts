@@ -25,6 +25,8 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
   type Field = HTMLInputElement | HTMLTextAreaElement;
   type FieldKind = "password" | "token" | "identity" | "freeText" | "neutral";
   type KeyKind = "password" | "token" | "identity" | "detail";
+  /** `ownWords` is set for token keys only. */
+  type KeyRole = { field: RegExp; kind: KeyKind; ownWords?: string };
 
   const blockedTypes = new Set([
     "hidden",
@@ -49,8 +51,8 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
   const tokenWords =
     /\b(tokens?|secret|bearer|credentials?|apikey|(api|owner|access|private|secret|service|license|auth|signing) key)\b/;
   /** A token's metadata, such as "Token name" or "Access key ID", is not the token. */
-  const tokenDetailWords = /\b(name|id|title|label|expir\w*)\b/;
-  const accountWords = /\b(user|account|login)\b/;
+  const tokenDetailWords = /\b(name|id|identifier|title|label|expir\w*)\b/;
+  const accountWords = /\b(user|account|login|identifier)\b/;
 
   /** Key role -> the words a field uses to ask for it. The first match wins, so passwords are never misread. */
   const keyRoles: { key: RegExp; field: RegExp; kind: KeyKind }[] = [
@@ -164,14 +166,24 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     isFocused: el === active,
   });
 
-  const roleOf = (keyName: string): { field: RegExp; kind: KeyKind } => {
+  const roleOf = (keyName: string): KeyRole => {
     // Any other name is a token. It also matches a field labelled with the same words (`shop:SHOP_CODE`).
     const ownWords = toWords(keyName.replace(/^.*:/, ""));
     return (
       keyRoles.find((role) => role.key.test(keyName)) ?? {
         field: ownWords ? new RegExp(`\\b${ownWords}\\b`) : /(?!)/,
         kind: "token",
+        ownWords,
       }
+    );
+  };
+
+  /** `TOKEN` must not enter "Token name", while `ACCESS_KEY_ID` belongs in "Access key ID". */
+  const namesKey = (el: Field, field: RegExp, ownWords: string): boolean => {
+    const words = wordsOf(el);
+    return (
+      field.test(words) &&
+      words.split(" ").every((word) => !tokenDetailWords.test(word) || ownWords.split(" ").includes(word))
     );
   };
 
@@ -179,13 +191,13 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
    * Hard boundary for every fill, focused or not. A password goes only into `type="password"`. A token goes only
    * there or into a field that asks for it by name. Nothing goes into search or comment boxes.
    */
-  const accepts = (el: Field, { field, kind }: { field: RegExp; kind: KeyKind }): boolean => {
+  const accepts = (el: Field, { field, kind, ownWords = "" }: KeyRole): boolean => {
     const fieldKind = kindOf(el);
     switch (kind) {
       case "password":
         return fieldKind === "password";
       case "token":
-        return ["password", "token"].includes(fieldKind) || (fieldKind === "neutral" && field.test(wordsOf(el)));
+        return ["password", "token"].includes(fieldKind) || (fieldKind === "neutral" && namesKey(el, field, ownWords));
       case "identity":
         return ["identity", "neutral"].includes(fieldKind);
       case "detail":
@@ -200,20 +212,21 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     const role = roleOf(keyName);
     const usable = fields.filter((el) => accepts(el, role));
     const focused = usable.find((el) => el === active);
-    if (focused) return focused;
+    const byWords = usable.find((el) => role.field.test(wordsOf(el)));
+    // After filling "Secret access key" that box has focus, yet `ACCESS_KEY_ID` belongs in "Access key ID".
+    const hasBetterLabel = role.kind === "token" && byWords && focused && !role.field.test(wordsOf(focused));
+    if (focused && !hasBetterLabel) return focused;
     switch (role.kind) {
       case "password":
         return usable.find((el) => !asksForToken(el)) ?? usable[0];
       case "token":
-        return usable.find((el) => role.field.test(wordsOf(el))) ?? usable.find(asksForToken) ?? usable[0];
+        return byWords ?? usable.find(asksForToken) ?? usable[0];
       case "identity":
         return (
-          usable.find((el) => role.field.test(wordsOf(el))) ??
-          usable.find((el) => kindOf(el) === "identity") ??
-          (fields.length === 1 ? usable[0] : undefined)
+          byWords ?? usable.find((el) => kindOf(el) === "identity") ?? (fields.length === 1 ? usable[0] : undefined)
         );
       case "detail":
-        return usable.find((el) => role.field.test(wordsOf(el))) ?? (fields.length === 1 ? usable[0] : undefined);
+        return byWords ?? (fields.length === 1 ? usable[0] : undefined);
     }
   };
 

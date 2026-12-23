@@ -58,6 +58,8 @@ const TEST_SECRET_VALUE = "ocv_e2e_synthetic_kpi_token_9f4b2c8e";
 const SESSION_COOKIE_NAME = "oomol_connect_admin_session";
 const SESSION_COOKIE_VALUE = "v1.e2e.mock.session.cookie";
 
+/** Key names whose words also appear in labels such as "Token name". */
+const SHORT_KEYS = ["TOKEN", "acme:TOKEN", "API_KEY", "SECRET", "ACCESS_KEY"];
 /** Non-default mock values. Every other key reveals `TEST_SECRET_VALUE`. */
 const TEST_USERNAME = "e2e-user@example.com";
 
@@ -124,6 +126,14 @@ const mockKeys = [
     updated_at: "2026-12-17T06:49:46Z",
     hint: "••••o_8Y",
   },
+  ...[...SHORT_KEYS, "ACCESS_KEY_ID"].map((name) => ({
+    name,
+    scope: "personal",
+    folder: "misc",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
   ...["LINEAR_EMAIL", "LINEAR_PASSWORD", "LINEAR_ORG_SLUG"].map((name) => ({
     name,
     scope: "work",
@@ -531,6 +541,29 @@ try {
   await fillKey(consolePage.popup, "GITHUB_PAT", "ok");
   assertEqual(await readInputs(consolePage.page), `q=|token_name=|api_key=${TEST_SECRET_VALUE}`, "Console key field");
   await consolePage.close();
+
+  for (const withSecretBox of [false, true]) {
+    const labels = await openSite("github.com", withSecretBox ? "/labels?secret" : "/labels");
+    for (const keyName of SHORT_KEYS) {
+      for (const index of [0, 1, 2, 3]) {
+        await labels.page.evaluate((i: number) => document.querySelectorAll("input")[i].focus(), index);
+        await fillKey(labels.popup, keyName, withSecretBox ? "ok" : "warn");
+        const readable = "token_name=|key_name=|secret_name=|access_key_id=";
+        assertEqual(
+          await readInputs(labels.page),
+          withSecretBox ? `${readable}|api_key=${TEST_SECRET_VALUE}` : readable,
+          `${keyName} with label field ${index} focused`,
+        );
+        await labels.page.evaluate(() => document.querySelectorAll("input").forEach((el) => (el.value = "")));
+      }
+    }
+    await fillKey(labels.popup, "ACCESS_KEY_ID", "ok");
+    assert(
+      (await readInputs(labels.page)).includes(`access_key_id=${TEST_SECRET_VALUE}`),
+      "ACCESS_KEY_ID must fill the Access key ID field",
+    );
+    await labels.close();
+  }
   console.log("[e2e] PASS: secrets never enter readable fields, and a labelled console key field still fills");
 
   for (const path of ["/shadow", "/iframe"]) {
@@ -794,6 +827,11 @@ function renderKnownSitePage(host: string, path: string): string | null {
     case "/console":
       return page(`<input type="search" name="q" autofocus /><input name="token_name" placeholder="Token name" />
         <input name="api_key" placeholder="API key" />`);
+    case "/labels":
+    case "/labels?secret":
+      return page(`<input name="token_name" placeholder="Token name" /><input name="key_name" placeholder="API key name" />
+        <input name="secret_name" placeholder="Secret name" /><input name="access_key_id" placeholder="Access key ID" />
+        ${path.endsWith("secret") ? '<input name="api_key" />' : ""}`);
     case "/org-login":
       return page(`<input name="org" placeholder="Workspace" /><input name="email" type="email" />
         <input name="password" type="password" /><input name="coupon" placeholder="Coupon code" />`);
