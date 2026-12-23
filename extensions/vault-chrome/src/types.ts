@@ -11,6 +11,10 @@ export interface VaultKeyMetadata {
   updated_at: string;
   hint: string;
   description?: string;
+  /** Issuing service, such as `stripe`. */
+  key_provider?: string;
+  /** Page where the key is rotated. Its host is the item's stored domain. */
+  rotation_url?: string;
 }
 
 /** Stable identifier for a single `(scope, folder, name)` key entry. */
@@ -44,6 +48,8 @@ export interface ExtensionSettings {
   allowedDomains: string[];
   clipboardClearSeconds: number;
   pinnedByHost: Record<string, string>;
+  /** Set once the built-in domains were merged in, so removing one in Settings sticks. */
+  knownDomainsSeeded: boolean;
 }
 
 export type VaultAuthMode = "cookie" | "admin_bearer" | "runtime_bearer";

@@ -2,7 +2,7 @@ import type { ChromeStorageArea } from "./chrome-types.ts";
 import type { VaultKeyMetadata } from "./types.ts";
 
 import { describe, expect, it, vi } from "vitest";
-import { injectedFillTargetField, injectedInspectTargetField } from "./dom-filler.ts";
+import { injectedTargetField } from "./dom-filler.ts";
 import {
   DEFAULT_ALLOWED_DOMAINS,
   matchAllowedDomain,
@@ -100,6 +100,43 @@ describe("domain allowlist & URL parsing", () => {
     expect(matchAllowedDomain("localhost", custom)).toBe("localhost");
     expect(matchAllowedDomain("mba.tailnet.ts.net", custom)).toBe("*.ts.net");
     expect(matchAllowedDomain("github.com", custom)).toBeNull();
+  });
+
+  it.each([
+    ["github.com", "*.github.com"],
+    ["www.github.com", "*.github.com"],
+    ["gitlab.com", "*.gitlab.com"],
+    ["linear.app", "*.linear.app"],
+    ["supabase.com", "*.supabase.com"],
+    ["vercel.com", "*.vercel.com"],
+    ["www.stripe.com", "stripe.com"],
+    ["dashboard.stripe.com", "dashboard.stripe.com"],
+    ["console.cloud.google.com", "console.cloud.google.com"],
+  ])("allows the known site %s by default", (host, rule) => {
+    expect(matchAllowedDomain(host, DEFAULT_ALLOWED_DOMAINS)).toBe(rule);
+  });
+
+  it.each([
+    "notgithub.com",
+    "github.com.evil.com",
+    "evil-stripe.com",
+    "stripe.com.evil.com",
+    "dashboard-stripe.com",
+    "github.io",
+    "attacker.vercel.app",
+    "attacker.supabase.co",
+    "sites.google.com",
+    "buy.stripe.com",
+    "wwwstripe.com",
+    "xn--gthub-n4a.com",
+  ])("never allows the lookalike or user-content host %s", (host) => {
+    expect(matchAllowedDomain(host, DEFAULT_ALLOWED_DOMAINS)).toBeNull();
+  });
+
+  it("treats www and apex as the same site for exact rules only", () => {
+    expect(matchAllowedDomain("www.example.com", ["example.com"])).toBe("example.com");
+    expect(matchAllowedDomain("example.com", ["www.example.com"])).toBe("www.example.com");
+    expect(matchAllowedDomain("login.example.com", ["example.com"])).toBeNull();
   });
 
   it("allows https tabs and loopback http only; rejects public http and browser schemes", () => {
@@ -251,6 +288,28 @@ describe("subdomain-to-Vault-folder ranking", () => {
     expect(searched.map((entry) => entry.item.name)).toEqual(["CREATE_TOKEN"]);
   });
 
+  it.each([
+    ["dashboard.stripe.com", "STRIPE_LIVE_API_KEY"],
+    ["www.github.com", "GITHUB_PAT"],
+    ["gitlab.com", "GITLAB_TOKEN"],
+    ["console.cloud.google.com", "GOOGLE_PLACES_API_KEY"],
+    ["console.neon.tech", "ACCESS_TOKEN"],
+    ["www.acme-billing.io", "PORTAL_CODE"],
+  ])("matches only the keys that belong to %s", (hostname, expected) => {
+    const base = { scope: "personal", provider: "cloudflare_vault", updated_at: "", hint: "••••" } as const;
+    const keys: VaultKeyMetadata[] = [
+      { ...base, folder: "cli/stripe", name: "STRIPE_LIVE_API_KEY" },
+      { ...base, folder: "dev/github", name: "GITHUB_PAT" },
+      { ...base, folder: "cli/glab", name: "GITLAB_TOKEN" },
+      { ...base, folder: "cloud/aws", name: "AWS_SECRET_ACCESS_KEY" },
+      { ...base, folder: "cloud/neon", name: "ACCESS_TOKEN" },
+      { ...base, folder: "apps/eatwhat/local", name: "GOOGLE_PLACES_API_KEY" },
+      { ...base, folder: "misc", name: "PORTAL_CODE", rotation_url: "https://acme-billing.io/keys" },
+    ];
+    const matched = rankVaultKeys(keys, { hostname }).filter((entry) => entry.matched);
+    expect(matched.map((entry) => entry.item.name)).toEqual([expected]);
+  });
+
   it("extracts primary subdomain tokens with alias expansion", () => {
     const tokens = extractHostTokens("finance.nicholasyan.site");
     expect(tokens.primaryTokens).toContain("finance");
@@ -281,6 +340,7 @@ describe("zero-disk-secret storage guarantee", () => {
     expect(Object.keys(sync.data.get(SYNC_SETTINGS_KEY) as Record<string, unknown>).sort()).toEqual([
       "allowedDomains",
       "clipboardClearSeconds",
+      "knownDomainsSeeded",
       "pinnedByHost",
       "vaultOrigin",
     ]);
@@ -300,6 +360,21 @@ describe("zero-disk-secret storage guarantee", () => {
     const unpinned = await togglePinnedKey("kpi.nicholasyan.site", keyId, backend);
     expect(unpinned.pinnedByHost["kpi.nicholasyan.site"]).toBeUndefined();
     expect((await loadSettings(backend)).allowedDomains).toEqual(["*.nicholasyan.site", "*.datax.io"]);
+  });
+});
+
+describe("known-domain seeding", () => {
+  it("adds known sites to settings saved by an older version, and lets the user remove them for good", async () => {
+    const sync = createMemoryStorageArea();
+    const backend = { sync: sync.area };
+    sync.data.set(SYNC_SETTINGS_KEY, { allowedDomains: ["*.nicholasyan.site", "crm.example.com"] });
+
+    const upgraded = await loadSettings(backend);
+    expect(upgraded.allowedDomains).toEqual(expect.arrayContaining(["crm.example.com", "*.github.com"]));
+
+    const withoutGithub = upgraded.allowedDomains.filter((pattern) => pattern !== "*.github.com");
+    await saveSettings({ allowedDomains: withoutGithub }, backend);
+    expect((await loadSettings(backend)).allowedDomains).toEqual(withoutGithub);
   });
 });
 
@@ -420,7 +495,10 @@ describe("Vault API client auth & error classification", () => {
   });
 });
 
-describe("DOM input detection and React-compatible filling", () => {
+describe("DOM input detection and filling", () => {
+  const origin = "https://kpi.nicholasyan.site";
+
+  /** Stand-in for a DOM input. Real layout, React, shadow DOM and iframes are covered by the e2e script. */
   class FakeElement {
     tagName: string;
     type: string;
@@ -429,32 +507,27 @@ describe("DOM input detection and React-compatible filling", () => {
     hidden = false;
     id = "";
     style: Record<string, string> = {};
-    attrs: Record<string, string> = {};
-    events: Event[] = [];
-    focused = false;
-    private _value = "";
-    _valueTracker = {
-      lastValue: "",
-      setValue(v: string) {
-        this.lastValue = v;
-      },
-    };
+    attrs: Record<string, string>;
+    events: string[] = [];
+    shadowRoot: FakeDocument | null = null;
+    contentDocument: FakeDocument | null = null;
     ownerDocument: FakeDocument;
+    private stored = "";
 
     constructor(doc: FakeDocument, tagName: string, attrs: Record<string, string> = {}) {
       this.ownerDocument = doc;
       this.tagName = tagName.toUpperCase();
       this.type = attrs.type ?? "text";
-      this.id = attrs.id ?? "";
       this.attrs = attrs;
+      doc.elements.push(this);
     }
 
     get value(): string {
-      return this._value;
+      return this.stored;
     }
 
     set value(next: string) {
-      this._value = next;
+      this.stored = next;
     }
 
     getAttribute(name: string): string | null {
@@ -462,16 +535,19 @@ describe("DOM input detection and React-compatible filling", () => {
     }
 
     getBoundingClientRect() {
-      return this.hidden ? { width: 0, height: 0 } : { width: 240, height: 36 };
+      return { width: 240, height: 36 };
+    }
+
+    getRootNode() {
+      return this.ownerDocument;
     }
 
     focus() {
-      this.focused = true;
       this.ownerDocument.activeElement = this;
     }
 
     dispatchEvent(event: Event): boolean {
-      this.events.push(event);
+      this.events.push(event.type);
       return true;
     }
 
@@ -483,60 +559,94 @@ describe("DOM input detection and React-compatible filling", () => {
   class FakeDocument {
     activeElement: FakeElement | null = null;
     elements: FakeElement[] = [];
+    location = { origin };
     defaultView = {
       getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
       HTMLInputElement: { prototype: FakeElement.prototype },
       HTMLTextAreaElement: { prototype: FakeElement.prototype },
-      InputEvent: undefined,
       setTimeout: () => 0,
     };
 
     querySelectorAll(): FakeElement[] {
       return this.elements;
     }
-
-    querySelector(): null {
-      return null;
-    }
   }
 
-  it("prefers focused input, falls back to password or token field, and dispatches input + change", () => {
+  const inspect = (doc: FakeDocument) => injectedTargetField(null, doc as unknown as Document);
+  const fill = (doc: FakeDocument, keyName: string, value: string, expectedOrigin = origin) =>
+    injectedTargetField({ keyName, value, origin: expectedOrigin }, doc as unknown as Document);
+
+  function createLoginForm() {
+    const doc = new FakeDocument();
+    const email = new FakeElement(doc, "input", { type: "email", name: "email", placeholder: "Email" });
+    const password = new FakeElement(doc, "input", { type: "password", name: "password", placeholder: "Password" });
+    return { doc, email, password };
+  }
+
+  it("prefers a focused neutral input, else the visible password field, and dispatches the events forms listen to", () => {
     const doc = new FakeDocument();
     const searchBox = new FakeElement(doc, "input", { type: "text", name: "q", placeholder: "Search" });
     const hiddenToken = new FakeElement(doc, "input", { type: "password", name: "hidden_pass" });
     hiddenToken.hidden = true;
-    const tokenInput = new FakeElement(doc, "input", {
-      type: "password",
-      name: "kpi_token",
-      placeholder: "KPI Wall Token",
-    });
-    doc.elements = [searchBox, hiddenToken, tokenInput];
+    const tokenInput = new FakeElement(doc, "input", { type: "password", placeholder: "KPI Wall Token" });
 
-    const inspected = injectedInspectTargetField(doc as unknown as Document);
-    expect(inspected).toEqual({
-      found: true,
-      label: "KPI Wall Token",
-      inputType: "password",
-      isFocused: false,
-    });
-
-    const filled = injectedFillTargetField("fake-kpi-secret-999", doc as unknown as Document);
-    expect(filled).toEqual({
-      ok: true,
-      fieldLabel: "KPI Wall Token",
-      inputType: "password",
-    });
+    const expected = { found: true, label: "KPI Wall Token", inputType: "password", isFocused: false };
+    expect(inspect(doc)).toEqual(expected);
+    expect(tokenInput.value).toBe("");
+    expect(fill(doc, "KPI_WALL_TOKEN", "fake-kpi-secret-999")).toEqual(expected);
     expect(tokenInput.value).toBe("fake-kpi-secret-999");
-    expect(tokenInput.focused).toBe(true);
-    expect(tokenInput.events.map((e) => e.type)).toEqual(["input", "change"]);
+    expect(hiddenToken.value).toBe("");
+    expect(tokenInput.events).toEqual(["input", "change", "blur", "focusout"]);
 
-    // When another input is explicitly focused, fill respects the focused field.
     searchBox.focus();
-    const inspectedFocused = injectedInspectTargetField(doc as unknown as Document);
-    expect(inspectedFocused.isFocused).toBe(true);
-    expect(inspectedFocused.label).toBe("Search");
-    const filledFocused = injectedFillTargetField("focused-val-123", doc as unknown as Document);
-    expect(filledFocused.ok).toBe(true);
+    expect(inspect(doc)).toMatchObject({ label: "Search", isFocused: true });
+    fill(doc, "KPI_WALL_TOKEN", "focused-val-123");
     expect(searchBox.value).toBe("focused-val-123");
+  });
+
+  it("fills a multi-field login in either order, whatever has focus", () => {
+    const { doc, email, password } = createLoginForm();
+    email.focus();
+    fill(doc, "OWNER_PASSWORD", "fake-pass");
+    expect([email.value, password.value]).toEqual(["", "fake-pass"]);
+
+    // The password field has focus now. The email key must still go to the email field.
+    fill(doc, "OWNER_EMAIL", "me@example.com");
+    expect([email.value, password.value]).toEqual(["me@example.com", "fake-pass"]);
+  });
+
+  it("refuses to put a secret into the email step of a multi-step login, or an email into a password box", () => {
+    const step1 = new FakeDocument();
+    const email = new FakeElement(step1, "input", { type: "text", autocomplete: "username" });
+    email.focus();
+    expect(fill(step1, "OWNER_PASSWORD", "fake-pass").found).toBe(false);
+    expect(email.value).toBe("");
+    expect(fill(step1, "OWNER_EMAIL", "me@example.com").found).toBe(true);
+
+    const step2 = new FakeDocument();
+    const password = new FakeElement(step2, "input", { type: "password" });
+    expect(fill(step2, "OWNER_EMAIL", "me@example.com").found).toBe(false);
+    expect(password.value).toBe("");
+  });
+
+  it("reaches open shadow roots and same-origin iframes, and skips a cross-origin iframe", () => {
+    for (const property of ["shadowRoot", "contentDocument"] as const) {
+      const doc = new FakeDocument();
+      const inner = new FakeDocument();
+      const token = new FakeElement(inner, "input", { type: "password" });
+      new FakeElement(doc, "div")[property] = inner;
+      expect(fill(doc, "API_KEY", "fake-inner").found).toBe(true);
+      expect(token.value).toBe("fake-inner");
+    }
+
+    const crossOrigin = new FakeDocument();
+    new FakeElement(crossOrigin, "iframe");
+    expect(fill(crossOrigin, "API_KEY", "fake-inner").found).toBe(false);
+  });
+
+  it("writes nothing when the page moved to another origin after the reveal", () => {
+    const { doc, password } = createLoginForm();
+    expect(fill(doc, "OWNER_PASSWORD", "fake-pass", "https://github.com").found).toBe(false);
+    expect(password.value).toBe("");
   });
 });

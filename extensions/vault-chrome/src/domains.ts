@@ -1,5 +1,30 @@
 export const DEFAULT_VAULT_ORIGIN = "https://open-connector.nicholasyan.site";
-export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = ["*.nicholasyan.site"];
+
+export interface KnownDomain {
+  patterns: readonly string[];
+  /** Vault folder / key-name tokens that belong to this site. */
+  tokens: readonly string[];
+}
+
+/**
+ * Third-party sites allowed by default, with the Vault names that belong to them.
+ * List only hosts the vendor controls: never deployment or user-content hosts (`vercel.app`, `supabase.co`,
+ * `github.io`, `sites.google.com`), nor `buy.stripe.com` / `checkout.stripe.com`, where merchants define fields.
+ */
+export const KNOWN_DOMAINS: readonly KnownDomain[] = [
+  { patterns: ["*.github.com"], tokens: ["github"] },
+  { patterns: ["*.gitlab.com"], tokens: ["gitlab", "glab"] },
+  { patterns: ["*.linear.app"], tokens: ["linear"] },
+  { patterns: ["*.supabase.com"], tokens: ["supabase"] },
+  { patterns: ["*.vercel.com"], tokens: ["vercel"] },
+  { patterns: ["stripe.com", "dashboard.stripe.com"], tokens: ["stripe"] },
+  { patterns: ["console.cloud.google.com"], tokens: ["google", "gcp"] },
+];
+
+export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = [
+  "*.nicholasyan.site",
+  ...KNOWN_DOMAINS.flatMap((site) => site.patterns),
+];
 export const DEFAULT_CLIPBOARD_CLEAR_SECONDS = 30;
 
 const hostnameLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -111,6 +136,7 @@ export function parseTabLocation(rawUrl: string | undefined): ParsedTabLocation 
  * Return the first allowlist pattern matching `hostname`, or `null` when blocked.
  * A wildcard `*.nicholasyan.site` matches both subdomains (`kpi.nicholasyan.site`, `a.b.nicholasyan.site`)
  * and the apex domain (`nicholasyan.site`), with strict dot-boundary checks.
+ * An exact rule treats `www.example.com` and `example.com` as the same site.
  */
 export function matchAllowedDomain(hostname: string, patterns: readonly string[]): string | null {
   const normalizedHost = hostname.trim().toLowerCase().replace(/\.+$/, "");
@@ -130,7 +156,7 @@ export function matchAllowedDomain(hostname: string, patterns: readonly string[]
       }
       continue;
     }
-    if (normalizedHost === pattern) {
+    if (stripWww(normalizedHost) === stripWww(pattern)) {
       return pattern;
     }
   }
@@ -175,6 +201,10 @@ export function sanitizeAllowedDomains(patterns: readonly string[]): string[] {
     result.push(normalized);
   }
   return result;
+}
+
+function stripWww(hostname: string): string {
+  return hostname.replace(/^www\./, "");
 }
 
 function isLoopbackHost(hostname: string): boolean {

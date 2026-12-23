@@ -118,13 +118,15 @@ function renderBlockedDomainState(hostname: string): void {
     subtitle: hostname,
     primaryLabel: `Add ${hostname}`,
     onPrimary: async () => {
+      // Save first: the permission prompt can take focus and close this popup before it resolves.
+      const saved = sendBackground({ type: "ADD_ALLOWED_DOMAIN", pattern: hostname });
       const originPattern = `https://${hostname}/*`;
       try {
         await chrome.permissions.request({ origins: [originPattern] });
       } catch {
         // Optional host permission grant is best-effort; activeTab still permits explicit fill.
       }
-      await sendBackground({ type: "ADD_ALLOWED_DOMAIN", pattern: hostname });
+      await saved;
       await loadState();
     },
     secondaryLabel: "Settings",

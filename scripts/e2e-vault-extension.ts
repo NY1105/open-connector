@@ -16,7 +16,12 @@ interface PlaywrightContext {
   serviceWorkers(): PlaywrightWorker[];
   waitForEvent(event: "serviceworker", options?: { timeout?: number }): Promise<PlaywrightWorker>;
   newPage(): Promise<PlaywrightPage>;
+  browser(): { newBrowserCDPSession(): Promise<PlaywrightCdpSession> } | null;
   close(): Promise<void>;
+}
+
+interface PlaywrightCdpSession {
+  send<T>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
 interface PlaywrightWorker {
@@ -52,6 +57,9 @@ interface PlaywrightLocator {
 const TEST_SECRET_VALUE = "ocv_e2e_synthetic_kpi_token_9f4b2c8e";
 const SESSION_COOKIE_NAME = "oomol_connect_admin_session";
 const SESSION_COOKIE_VALUE = "v1.e2e.mock.session.cookie";
+
+/** Non-default mock values. Every other key reveals `TEST_SECRET_VALUE`. */
+const TEST_USERNAME = "e2e-user@example.com";
 
 const args = process.argv.slice(2);
 const extensionDir = resolve(readArg(args, "--extension") ?? join(process.cwd(), "extensions/vault-chrome/dist"));
@@ -116,7 +124,27 @@ const mockKeys = [
     updated_at: "2026-12-17T06:49:46Z",
     hint: "••••o_8Y",
   },
+  ...["GITHUB_USERNAME", "GITHUB_PASSWORD"].map((name) => ({
+    name,
+    scope: "personal",
+    folder: "dev/github",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  })),
+  {
+    name: "SUPABASE_ACCESS_TOKEN",
+    scope: "personal",
+    folder: "apps/eatwhat/prod",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-17T06:49:46Z",
+    hint: "••••",
+  },
 ];
+
+/** Input events reported by the page inside the cross-origin iframe. Must stay empty. */
+const crossOriginInputs: string[] = [];
+const reactLoginScript = await bundleReactLogin();
 
 const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) => {
   const host = (req.headers.host ?? "").split(":")[0]?.toLowerCase() ?? "";
@@ -183,7 +211,7 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
               name: body.name ?? "KPI_WALL_TOKEN",
               scope: body.scope ?? "personal",
               folder: body.folder ?? "apps/kpi-wall",
-              value: TEST_SECRET_VALUE,
+              value: body.name === "GITHUB_USERNAME" ? TEST_USERNAME : TEST_SECRET_VALUE,
               provider: "cloudflare_vault",
               updated_at: "2026-12-18T12:38:38Z",
               hint: "••••2c8e",
@@ -198,6 +226,16 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
   if (host === "kpi.nicholasyan.site") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(renderMockKpiPage());
+    return;
+  }
+
+  if (url.pathname === "/leak") {
+    crossOriginInputs.push(url.search);
+  }
+  const sitePage = renderKnownSitePage(host, url.pathname);
+  if (sitePage) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(sitePage);
     return;
   }
 
@@ -234,7 +272,9 @@ try {
       `--load-extension=${extensionDir}`,
       "--ignore-certificate-errors",
       "--no-proxy-server",
-      "--host-resolver-rules=MAP *.nicholasyan.site 127.0.0.1, MAP nicholasyan.site 127.0.0.1, MAP example.com 127.0.0.1",
+      // Everything resolves to the mock server, so no real site is ever contacted.
+      "--host-resolver-rules=MAP * 127.0.0.1",
+      "--enable-unsafe-extension-debugging",
       "--no-first-run",
       "--no-default-browser-check",
       "--window-position=-2400,-2400",
@@ -395,6 +435,54 @@ try {
 
   await matchedPopup.close();
   await kpiPage.close();
+  requireBiometric = false;
+
+  // 6. Known third-party sites. The settings stored above predate the built-in domains, so this also proves
+  // the upgrade path. Access comes only from `activeTab`, through a real toolbar click.
+  const github = await openSite("www.github.com", "/login");
+  const keyNames = await github.popup.locator(".key-row .key-name").first().textContent();
+  assert(keyNames?.startsWith("GITHUB_"), `Expected a GitHub key ranked #1, got '${keyNames}'`);
+  await fillKey(github.popup, "GITHUB_PASSWORD", "ok");
+  let login = await readReactLogin(github.page);
+  assertEqual(login.username, "", "A password must not land in the autofocused username field");
+  assertEqual(login.password, TEST_SECRET_VALUE, "React password state must update");
+  await fillKey(github.popup, "GITHUB_USERNAME", "ok");
+  login = await readReactLogin(github.page);
+  assertEqual(login.username, TEST_USERNAME, "React username state must update");
+  assertEqual(login.password, TEST_SECRET_VALUE, "Password must survive the username fill");
+  assertEqual(login.touched, "password,username", "React onBlur must fire for both fields");
+  await github.close();
+  console.log("[e2e] PASS: real React login on a known site, both fields, wrong field focused");
+
+  for (const path of ["/shadow", "/iframe"]) {
+    const site = await openSite("supabase.com", path);
+    await fillKey(site.popup, "SUPABASE_ACCESS_TOKEN", "ok");
+    const value = await site.page.evaluate(() => {
+      const host = document.getElementById("host")!;
+      const root = host.shadowRoot ?? (host as HTMLIFrameElement).contentDocument!;
+      return root.querySelector("input")!.value;
+    });
+    assertEqual(value, TEST_SECRET_VALUE, `Expected a fill inside ${path}`);
+    await site.close();
+  }
+  console.log("[e2e] PASS: open shadow root and same-origin iframe filled");
+
+  const embedded = await openSite("supabase.com", "/cross-origin");
+  await fillKey(embedded.popup, "SUPABASE_ACCESS_TOKEN", "warn");
+  await embedded.close();
+  assertEqual(crossOriginInputs.join(""), "", "A cross-origin iframe must never receive a value");
+  console.log("[e2e] PASS: cross-origin iframe refused");
+
+  const revealsBeforeSpoofs = counters.revealCalls;
+  for (const host of ["notgithub.com", "github.com.evil.com", "evil-stripe.com"]) {
+    const spoof = await openSite(host, "/login", ".state-title");
+    const title = (await spoof.popup.locator(".state-title").textContent())?.trim();
+    assertEqual(title, "Domain not allowed", `${host} must be blocked`);
+    assertEqual(await spoof.popup.locator(".key-row").count(), 0, `${host} must render 0 keys`);
+    await spoof.close();
+  }
+  assertEqual(counters.revealCalls, revealsBeforeSpoofs, "Lookalike hosts must never trigger a reveal");
+  console.log("[e2e] PASS: lookalike domains blocked");
 
   assert(pageErrors.length === 0, `Unexpected page/extension errors: ${pageErrors.join("; ")}`);
   console.log(
@@ -406,6 +494,85 @@ try {
   }
   server.close();
   await rm(tempRoot, { recursive: true, force: true });
+}
+
+/** Open a site, click the toolbar button on it (the real `activeTab` grant), and open the popup for that tab. */
+async function openSite(
+  host: string,
+  path: string,
+  readySelector = ".key-row",
+): Promise<{ page: PlaywrightPage; popup: PlaywrightPage; close(): Promise<void> }> {
+  const worker = context!.serviceWorkers()[0];
+  const extensionId = new URL(worker.url()).host;
+  const page = await context!.newPage();
+  page.on("pageerror", (err) => pageErrors.push(`${host}: ${String(err)}`));
+  await page.goto(`https://${host}:${port}${path}`, { waitUntil: "load" });
+  const tabId = await findTabIdByHost(worker, host);
+
+  const cdp = await context!.browser()!.newBrowserCDPSession();
+  const { targetInfos } = await cdp.send<{ targetInfos: Array<{ targetId: string; url: string }> }>(
+    "Target.getTargets",
+    { filter: [{ type: "tab" }] },
+  );
+  const target = targetInfos.find((info) => URL.canParse(info.url) && new URL(info.url).hostname === host);
+  assert(target, `No CDP tab target for ${host}`);
+  await cdp.send("Extensions.triggerAction", { id: extensionId, targetId: target.targetId });
+
+  const popup = await context!.newPage();
+  popup.on("pageerror", (err) => pageErrors.push(`${host} popup: ${String(err)}`));
+  await popup.setViewportSize({ width: 384, height: 440 });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`, { waitUntil: "domcontentloaded" });
+  await popup.waitForSelector(readySelector, { timeout: 10_000 });
+  return {
+    page,
+    popup,
+    async close() {
+      await popup.close();
+      await page.close();
+    },
+  };
+}
+
+async function fillKey(popup: PlaywrightPage, keyName: string, expected: "ok" | "warn"): Promise<void> {
+  await popup.locator(`.key-row[data-key-name="${keyName}"] .btn-fill`).click();
+  const toast = `.status-toast.${expected}:has-text("${keyName}")`;
+  await popup.waitForSelector(toast, { timeout: 10_000 });
+}
+
+async function readReactLogin(page: PlaywrightPage): Promise<{ username: string; password: string; touched: string }> {
+  return page.evaluate(() => JSON.parse(document.getElementById("react-state")!.textContent!));
+}
+
+/** Bundle a real React controlled login form, with the username field focused on load. */
+async function bundleReactLogin(): Promise<string> {
+  const { build } = await import("esbuild");
+  const result = await build({
+    stdin: {
+      contents: `
+        import { createElement as h, useState } from "react";
+        import { createRoot } from "react-dom/client";
+        function Login() {
+          const [state, setState] = useState({ username: "", password: "" });
+          const [touched, setTouched] = useState([]);
+          const bind = (name) => ({
+            name,
+            value: state[name],
+            onChange: (e) => setState((prev) => ({ ...prev, [name]: e.target.value })),
+            onBlur: () => setTouched((prev) => [...new Set([...prev, name])].sort()),
+          });
+          return h("form", null,
+            h("input", { ...bind("username"), autoComplete: "username", autoFocus: true }),
+            h("input", { ...bind("password"), type: "password" }),
+            h("pre", { id: "react-state" }, JSON.stringify({ ...state, touched: touched.join() })));
+        }
+        createRoot(document.getElementById("root")).render(h(Login));`,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    write: false,
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+  return result.outputFiles[0].text;
 }
 
 async function capturePopupShot(page: PlaywrightPage, outPath: string): Promise<void> {
@@ -516,6 +683,29 @@ function assert(condition: unknown, message: string): asserts condition {
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected) {
     throw new Error(`E2E assertion failed: ${message} (actual=${String(actual)}, expected=${String(expected)})`);
+  }
+}
+
+function renderKnownSitePage(host: string, path: string): string | null {
+  const input = `<input type="password" name="token" />`;
+  const page = (body: string): string => `<!doctype html><meta charset="utf-8" /><title>${host}</title>${body}`;
+  switch (path) {
+    case "/login":
+      return page(`<div id="root"></div><script>${reactLoginScript}</script>`);
+    case "/shadow":
+      return page(`<div id="host"></div><script>host.attachShadow({ mode: "open" }).innerHTML = '${input}';</script>`);
+    case "/iframe":
+      return page(`<iframe id="host" src="/token-form"></iframe>`);
+    case "/cross-origin":
+      return page(`<iframe src="https://example.com:${port}/reporting-form"></iframe>`);
+    case "/token-form":
+      return page(input);
+    case "/reporting-form":
+      return page(
+        `${input}<script>document.querySelector("input").oninput = (e) => fetch("/leak?v=" + e.target.value);</script>`,
+      );
+    default:
+      return null;
   }
 }
 

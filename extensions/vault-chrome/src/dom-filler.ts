@@ -1,17 +1,25 @@
 import type { TargetFieldSummary } from "./types.ts";
 
-export interface InjectedFillResult {
-  ok: boolean;
-  fieldLabel?: string;
-  inputType?: string;
-  reason?: string;
+export interface FieldFillRequest {
+  /** Vault key name. Decides whether the value belongs in a username/email field or in a secret field. */
+  keyName: string;
+  value: string;
+  /** Origin verified by the service worker. A page that navigated elsewhere in the meantime is never filled. */
+  origin: string;
 }
 
 /**
- * Self-contained page inspection function suitable for `chrome.scripting.executeScript`.
- * Reads only field metadata (never field values).
+ * Self-contained page function for `chrome.scripting.executeScript`: find the target field and, when `fill`
+ * is given, write the value into it. With `fill: null` it only reads field metadata, never field values.
+ *
+ * Searches the top document, open shadow roots and same-origin iframes. A cross-origin iframe exposes no
+ * `contentDocument`, so it can never be inspected or filled.
  */
-export function injectedInspectTargetField(doc: Document = document): TargetFieldSummary {
+export function injectedTargetField(fill: FieldFillRequest | null, doc: Document = document): TargetFieldSummary {
+  type Field = HTMLInputElement | HTMLTextAreaElement;
+  type FieldKind = "secret" | "identity" | "neutral";
+
+  const notFound: TargetFieldSummary = { found: false, label: "", inputType: "", isFocused: false };
   const blockedTypes = new Set([
     "hidden",
     "checkbox",
@@ -29,314 +37,121 @@ export function injectedInspectTargetField(doc: Document = document): TargetFiel
     "time",
     "week",
   ]);
-  const tokenHintRegex =
+  const secretHintRegex =
     /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
+  const identityHintRegex = /(e-?mail|user[-_\s]?(name|id)|login)/i;
+  const identityKeyRegex = /(e?mail|user_?name|user|login)$/i;
 
-  const isEditableField = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
-    if (!el) return false;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "textarea") {
-      const ta = el as HTMLTextAreaElement;
-      return !ta.disabled && !ta.readOnly;
-    }
-    if (tag !== "input") return false;
-    const input = el as HTMLInputElement;
-    const type = (input.type || "text").toLowerCase();
-    return !blockedTypes.has(type) && !input.disabled && !input.readOnly;
+  const typeOf = (el: Field): string =>
+    el.tagName.toLowerCase() === "textarea" ? "textarea" : (el.type || "text").toLowerCase();
+
+  const isFillable = (el: Element | null): el is Field => {
+    if (!el || !["input", "textarea"].includes(el.tagName.toLowerCase())) return false;
+    const field = el as Field;
+    if (blockedTypes.has(typeOf(field)) || field.disabled || field.readOnly) return false;
+    if (field.hidden || field.getAttribute("aria-hidden") === "true") return false;
+    const style = field.ownerDocument.defaultView?.getComputedStyle(field);
+    if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return false;
+    const rect = field.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
   };
 
-  const isVisible = (el: HTMLElement): boolean => {
-    const view = el.ownerDocument?.defaultView;
-    if (view && typeof view.getComputedStyle === "function") {
-      const style = view.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-        return false;
-      }
-    }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-    if (typeof el.getBoundingClientRect === "function") {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) {
-        return false;
-      }
-    }
-    return true;
-  };
+  /** Nested tree behind an element: its open shadow root, or its document when it is a same-origin iframe. */
+  const innerRoot = (el: Element): Document | ShadowRoot | null =>
+    el.shadowRoot ?? (el as HTMLIFrameElement).contentDocument ?? null;
 
-  const describeField = (el: HTMLInputElement | HTMLTextAreaElement): string => {
-    const aria = el.getAttribute("aria-label")?.trim();
-    if (aria) return aria;
-    if (el.id) {
-      const labelEl = doc.querySelector(`label[for="${CSS.escape ? CSS.escape(el.id) : el.id}"]`);
-      const labelText = labelEl?.textContent?.trim();
-      if (labelText) return labelText;
-    }
-    const parentLabel = el.closest?.("label")?.textContent?.trim();
-    if (parentLabel) return parentLabel;
-    const placeholder = el.getAttribute("placeholder")?.trim();
-    if (placeholder) return placeholder;
-    const name = el.getAttribute("name")?.trim();
-    if (name) return name;
-    if (el.tagName.toLowerCase() === "textarea") return "Text area";
-    return (el as HTMLInputElement).type === "password" ? "Password" : "Text input";
-  };
-
-  const getDeepActiveElement = (): Element | null => {
-    let active: Element | null = doc.activeElement;
-    while (active && "shadowRoot" in active && active.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    return active;
-  };
-
-  const active = getDeepActiveElement();
-  if (isEditableField(active) && isVisible(active)) {
-    return {
-      found: true,
-      label: describeField(active),
-      inputType: active.tagName.toLowerCase() === "textarea" ? "textarea" : (active as HTMLInputElement).type || "text",
-      isFocused: true,
-    };
-  }
-
-  const allCandidates = Array.from(doc.querySelectorAll("input, textarea")).filter(
-    (node): node is HTMLInputElement | HTMLTextAreaElement => isEditableField(node) && isVisible(node),
-  );
-
-  const passwordField = allCandidates.find(
-    (el) =>
-      el.tagName.toLowerCase() === "input" && ((el as HTMLInputElement).type || "text").toLowerCase() === "password",
-  );
-  if (passwordField) {
-    return {
-      found: true,
-      label: describeField(passwordField),
-      inputType: "password",
-      isFocused: false,
-    };
-  }
-
-  const tokenField = allCandidates.find((el) => {
-    const label = describeField(el);
-    const meta = [
-      el.getAttribute("name") ?? "",
-      el.getAttribute("id") ?? "",
-      el.getAttribute("placeholder") ?? "",
-      el.getAttribute("aria-label") ?? "",
-      el.getAttribute("autocomplete") ?? "",
-      label,
-    ].join(" ");
-    return tokenHintRegex.test(meta);
-  });
-  if (tokenField) {
-    return {
-      found: true,
-      label: describeField(tokenField),
-      inputType:
-        tokenField.tagName.toLowerCase() === "textarea" ? "textarea" : (tokenField as HTMLInputElement).type || "text",
-      isFocused: false,
-    };
-  }
-
-  if (allCandidates.length === 1) {
-    const single = allCandidates[0];
-    return {
-      found: true,
-      label: describeField(single),
-      inputType: single.tagName.toLowerCase() === "textarea" ? "textarea" : (single as HTMLInputElement).type || "text",
-      isFocused: false,
-    };
-  }
-
-  return {
-    found: false,
-    label: "",
-    inputType: "",
-    isFocused: false,
-  };
-}
-
-/**
- * Self-contained page input filler suitable for `chrome.scripting.executeScript`.
- * Uses the native prototype `value` setter and resets React's `_valueTracker` when present,
- * then dispatches `input` and `change` events so React, Vue, and vanilla inputs update immediately.
- */
-export function injectedFillTargetField(secretValue: string, doc: Document = document): InjectedFillResult {
-  const blockedTypes = new Set([
-    "hidden",
-    "checkbox",
-    "radio",
-    "submit",
-    "button",
-    "file",
-    "image",
-    "reset",
-    "range",
-    "color",
-    "date",
-    "datetime-local",
-    "month",
-    "time",
-    "week",
-  ]);
-  const tokenHintRegex =
-    /(token|api[-_\s]?key|owner[-_\s]?key|secret|password|passcode|pass|auth|bearer|credential|code)/i;
-
-  const isEditableField = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement => {
-    if (!el) return false;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "textarea") {
-      const ta = el as HTMLTextAreaElement;
-      return !ta.disabled && !ta.readOnly;
-    }
-    if (tag !== "input") return false;
-    const input = el as HTMLInputElement;
-    const type = (input.type || "text").toLowerCase();
-    return !blockedTypes.has(type) && !input.disabled && !input.readOnly;
-  };
-
-  const isVisible = (el: HTMLElement): boolean => {
-    const view = el.ownerDocument?.defaultView;
-    if (view && typeof view.getComputedStyle === "function") {
-      const style = view.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-        return false;
-      }
-    }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-    if (typeof el.getBoundingClientRect === "function") {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  const describeField = (el: HTMLInputElement | HTMLTextAreaElement): string => {
-    const aria = el.getAttribute("aria-label")?.trim();
-    if (aria) return aria;
-    if (el.id) {
-      const labelEl = doc.querySelector(`label[for="${CSS.escape ? CSS.escape(el.id) : el.id}"]`);
-      const labelText = labelEl?.textContent?.trim();
-      if (labelText) return labelText;
-    }
-    const parentLabel = el.closest?.("label")?.textContent?.trim();
-    if (parentLabel) return parentLabel;
-    const placeholder = el.getAttribute("placeholder")?.trim();
-    if (placeholder) return placeholder;
-    const name = el.getAttribute("name")?.trim();
-    if (name) return name;
-    if (el.tagName.toLowerCase() === "textarea") return "Text area";
-    return (el as HTMLInputElement).type === "password" ? "Password" : "Text input";
-  };
-
-  const getDeepActiveElement = (): Element | null => {
-    let active: Element | null = doc.activeElement;
-    while (active && "shadowRoot" in active && active.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    return active;
-  };
-
-  const selectTarget = (): HTMLInputElement | HTMLTextAreaElement | null => {
-    const active = getDeepActiveElement();
-    if (isEditableField(active) && isVisible(active)) {
-      return active;
-    }
-
-    const allCandidates = Array.from(doc.querySelectorAll("input, textarea")).filter(
-      (node): node is HTMLInputElement | HTMLTextAreaElement => isEditableField(node) && isVisible(node),
-    );
-
-    const passwordField = allCandidates.find(
-      (el) =>
-        el.tagName.toLowerCase() === "input" && ((el as HTMLInputElement).type || "text").toLowerCase() === "password",
-    );
-    if (passwordField) return passwordField;
-
-    const tokenField = allCandidates.find((el) => {
-      const label = describeField(el);
-      const meta = [
-        el.getAttribute("name") ?? "",
-        el.getAttribute("id") ?? "",
-        el.getAttribute("placeholder") ?? "",
-        el.getAttribute("aria-label") ?? "",
-        el.getAttribute("autocomplete") ?? "",
-        label,
-      ].join(" ");
-      return tokenHintRegex.test(meta);
+  const collectFields = (root: Document | ShadowRoot): Field[] =>
+    Array.from(root.querySelectorAll("*")).flatMap((el) => {
+      const inner = innerRoot(el);
+      return inner ? collectFields(inner) : isFillable(el) ? [el] : [];
     });
-    if (tokenField) return tokenField;
 
-    if (allCandidates.length === 1) {
-      return allCandidates[0];
+  const deepActiveElement = (): Element | null => {
+    let active = doc.activeElement;
+    for (let inner = active && innerRoot(active); inner?.activeElement; inner = innerRoot(active!)) {
+      active = inner.activeElement;
     }
-
-    return null;
+    return active;
   };
 
-  const target = selectTarget();
-  if (!target) {
-    return { ok: false, reason: "no_target_input" };
-  }
-
-  const view = target.ownerDocument?.defaultView ?? globalThis;
-  const isTextarea = target.tagName.toLowerCase() === "textarea";
-  const proto = isTextarea ? view.HTMLTextAreaElement?.prototype : view.HTMLInputElement?.prototype;
-  const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
-
-  const previousValue = target.value;
-  if (typeof target.focus === "function") {
-    target.focus();
-  }
-
-  if (nativeSetter) {
-    nativeSetter.call(target, secretValue);
-  } else {
-    target.value = secretValue;
-  }
-
-  // Ensure React's internal value tracker observes a change even if value matched or was updated programmatically.
-  const tracker = (target as unknown as { _valueTracker?: { setValue?(value: string): void } })._valueTracker;
-  if (tracker && typeof tracker.setValue === "function") {
-    tracker.setValue(previousValue === secretValue ? "" : previousValue);
-  }
-
-  const InputEventCtor = view.InputEvent;
-  if (typeof InputEventCtor === "function") {
-    target.dispatchEvent(
-      new InputEventCtor("input", {
-        bubbles: true,
-        cancelable: false,
-        inputType: "insertText",
-        data: null,
-      }),
+  const describeField = (el: Field): string => {
+    const labelFor = el.id
+      ? (el.getRootNode() as Document | ShadowRoot).querySelector(`label[for="${CSS.escape(el.id)}"]`)
+      : null;
+    return (
+      el.getAttribute("aria-label")?.trim() ||
+      labelFor?.textContent?.trim() ||
+      el.closest("label")?.textContent?.trim() ||
+      el.getAttribute("placeholder")?.trim() ||
+      el.getAttribute("name")?.trim() ||
+      (typeOf(el) === "textarea" ? "Text area" : typeOf(el) === "password" ? "Password" : "Text input")
     );
-  } else {
-    target.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const kindOf = (el: Field): FieldKind => {
+    if (typeOf(el) === "password") return "secret";
+    const autocomplete = el.getAttribute("autocomplete") ?? "";
+    if (typeOf(el) === "email" || /\b(username|email)\b/i.test(autocomplete)) return "identity";
+    const meta = [el.getAttribute("name"), el.id, el.getAttribute("placeholder"), autocomplete, describeField(el)].join(
+      " ",
+    );
+    if (secretHintRegex.test(meta)) return "secret";
+    return identityHintRegex.test(meta) ? "identity" : "neutral";
+  };
+
+  const active = deepActiveElement();
+  const fields = collectFields(doc);
+
+  /**
+   * The focused field wins unless it is the wrong kind: a password must never land in a focused email box
+   * (where it would be readable), nor a username in the password box.
+   */
+  const pickField = (wanted: "secret" | "identity"): Field | undefined => {
+    if (isFillable(active) && [wanted, "neutral"].includes(kindOf(active))) return active;
+    return (
+      (wanted === "secret" ? fields.find((el) => typeOf(el) === "password") : undefined) ??
+      fields.find((el) => kindOf(el) === wanted) ??
+      (fields.length === 1 && kindOf(fields[0]) === "neutral" ? fields[0] : undefined)
+    );
+  };
+
+  const target = fill
+    ? pickField(identityKeyRegex.test(fill.keyName) ? "identity" : "secret")
+    : (pickField("secret") ?? pickField("identity"));
+  if (!target || (fill && doc.location.origin !== fill.origin)) {
+    return notFound;
   }
+
+  const summary: TargetFieldSummary = {
+    found: true,
+    label: describeField(target),
+    inputType: typeOf(target),
+    isFocused: target === active,
+  };
+  if (!fill) {
+    return summary;
+  }
+
+  const view = target.ownerDocument.defaultView ?? window;
+  const proto = typeOf(target) === "textarea" ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
+  target.focus();
+  // The native setter bypasses framework overrides on the element, so React sees a changed value on `input`.
+  Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, fill.value);
+  // `composed` lets listeners outside a shadow root see the events, as they do for real typing.
+  target.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   target.dispatchEvent(new Event("change", { bubbles: true }));
+  // The popup holds window focus, so the page gets no blur of its own. Forms that validate or commit on blur need one.
+  target.dispatchEvent(new Event("blur", { composed: true }));
+  target.dispatchEvent(new Event("focusout", { bubbles: true, composed: true }));
 
   // Brief emerald confirmation ring that restores inline style cleanly.
-  if (target.style) {
-    const prevOutline = target.style.outline;
-    const prevOutlineOffset = target.style.outlineOffset;
-    target.style.outline = "2px solid #16a34a";
-    target.style.outlineOffset = "1px";
-    view.setTimeout?.(() => {
-      target.style.outline = prevOutline;
-      target.style.outlineOffset = prevOutlineOffset;
-    }, 1100);
-  }
+  const { outline, outlineOffset } = target.style;
+  target.style.outline = "2px solid #16a34a";
+  target.style.outlineOffset = "1px";
+  view.setTimeout(() => {
+    target.style.outline = outline;
+    target.style.outlineOffset = outlineOffset;
+  }, 1100);
 
-  return {
-    ok: true,
-    fieldLabel: describeField(target),
-    inputType: isTextarea ? "textarea" : (target as HTMLInputElement).type || "text",
-  };
+  return summary;
 }

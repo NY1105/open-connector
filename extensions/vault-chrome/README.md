@@ -20,9 +20,10 @@ node scripts/build-vault-extension.ts --out /path/to/open-connector-vault-extens
 
 ## Security Properties
 
-- **Strict domain allowlist:** Defaults to `*.nicholasyan.site` (editable in Settings). Non-allowlisted domains are blocked from inspection and injection.
+- **Strict domain allowlist:** Defaults to `*.nicholasyan.site` plus the vendor sites in `KNOWN_DOMAINS` (`src/domains.ts`): GitHub, GitLab, Linear, Supabase, Vercel, Stripe and Google Cloud Console. Every entry can be removed in Settings. Matching is on whole domain labels, so `notgithub.com` and `github.com.evil.com` never match. Non-allowlisted domains are blocked from inspection and injection.
+- **Right field only:** Keys named `*_EMAIL`, `*_USERNAME`, `*_USER` or `*_LOGIN` go to the username/email field, every other key to the password/token field, even when the other one has focus. Open shadow roots and same-origin iframes are searched. Cross-origin iframes are never touched.
 - **Explicit action only:** Secrets are never auto-filled on page load. Decryption happens strictly on demand when you click **Fill** or **Copy**.
 - **Zero plaintext secrets on disk:** Only non-secret preferences (`vaultOrigin`, `allowedDomains`, `clipboardClearSeconds`, `pinnedByHost`) are persisted in `chrome.storage.sync`. Optional bearer tokens live only in RAM (`chrome.storage.session`), and revealed secrets are discarded immediately after injection.
 - **Session-cookie first:** Uses your existing signed-in `https://open-connector.nicholasyan.site` browser session (`credentials: "include"`), with one-click fallback links when sign-in (HTTP 401) or Touch ID unlock (HTTP 428) is required.
-- **Navigation-race protection:** The background service worker re-reads and re-validates the live tab URL right before revealing and injecting any secret.
+- **Navigation-race protection:** The background service worker re-reads and re-validates the live tab URL right before revealing a secret, and the injected filler checks the page origin again before writing it.
 - **Keyboard shortcut:** `Alt+Shift+V` opens the Vault popup.

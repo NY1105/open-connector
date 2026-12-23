@@ -7,7 +7,7 @@ import type {
   TargetFieldSummary,
 } from "./types.ts";
 
-import { injectedFillTargetField, injectedInspectTargetField } from "./dom-filler.ts";
+import { injectedTargetField } from "./dom-filler.ts";
 import { matchAllowedDomain, parseTabLocation } from "./domains.ts";
 import {
   addAllowedDomain,
@@ -201,8 +201,8 @@ async function inspectTabTargetField(tabId: number): Promise<TargetFieldSummary 
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
-      func: injectedInspectTargetField,
-      args: [],
+      func: injectedTargetField,
+      args: [null],
     });
     return results[0]?.result ?? null;
   } catch {
@@ -248,30 +248,26 @@ async function fillKeyInTab(
     };
   }
 
-  // Secret value lives strictly in this local variable and is discarded after injection.
-  let secretValue: string | null = reveal.secret.value;
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: injectedFillTargetField,
-      args: [secretValue],
+      func: injectedTargetField,
+      args: [{ keyName: key.name, value: reveal.secret.value, origin: location.origin }],
     });
-    secretValue = null;
 
     const result = results[0]?.result;
-    if (!result || !result.ok) {
+    if (!result?.found) {
       return {
         ok: false,
         code: "no_target_input",
-        message: "No visible input field found on this page.",
+        message: `No field for ${key.name} on this page.`,
       };
     }
     return {
       ok: true,
-      fieldLabel: result.fieldLabel,
+      fieldLabel: result.label,
     };
   } catch (error) {
-    secretValue = null;
     const message = error instanceof Error ? error.message : "Unable to access page input.";
     return {
       ok: false,
