@@ -50,6 +50,8 @@ export interface ExtensionSettings {
   pinnedByHost: Record<string, string>;
   /** Set once the built-in domains were merged in, so removing one in Settings sticks. */
   knownDomainsSeeded: boolean;
+  /** Fill sign-in fields on `*.nicholasyan.site` when the page loads. */
+  autofillOnLoad: boolean;
 }
 
 export type VaultAuthMode = "cookie" | "admin_bearer" | "runtime_bearer";
@@ -89,6 +91,13 @@ export interface FillKeysResult {
   message?: string;
 }
 
+/** Reply to a content script. It never carries a key name or a value. */
+export interface AutofillResult {
+  filled: boolean;
+  /** The page had no matching field yet, so a later render is worth another look. */
+  retry: boolean;
+}
+
 export interface CopyKeyResult {
   ok: boolean;
   code?: "auth_required" | "biometric_required" | "error";
@@ -104,6 +113,7 @@ export interface SettingsResponse {
 }
 
 export type BackgroundRequest =
+  | { type: "AUTOFILL_PAGE" }
   | { type: "GET_POPUP_STATE"; tabId?: number }
   | { type: "FILL_KEYS"; tabId: number; hostname: string; keys: VaultKeyIdentity[] }
   | { type: "COPY_KEY"; key: VaultKeyIdentity }

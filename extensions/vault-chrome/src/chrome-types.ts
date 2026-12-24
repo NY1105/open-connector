@@ -20,9 +20,18 @@ export interface ChromeInjectionResult<T = unknown> {
 }
 
 export interface ChromeScriptingExecuteOptions<Args extends unknown[], Result> {
-  target: { tabId: number; allFrames?: boolean };
+  target: { tabId: number; documentIds?: string[] };
   func: (...args: Args) => Result;
   args?: Args;
+}
+
+export interface ChromeMessageSender {
+  id?: string;
+  url?: string;
+  tab?: ChromeTab;
+  frameId?: number;
+  documentId?: string;
+  documentLifecycle?: "prerender" | "active" | "cached" | "pending_deletion";
 }
 
 export interface ChromeRuntimeApi {
@@ -33,7 +42,7 @@ export interface ChromeRuntimeApi {
     addListener(
       callback: (
         message: unknown,
-        sender: { id?: string; url?: string; tab?: ChromeTab },
+        sender: ChromeMessageSender,
         sendResponse: (response?: unknown) => void,
       ) => boolean | void,
     ): void;

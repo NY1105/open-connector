@@ -163,6 +163,15 @@ export function matchAllowedDomain(hostname: string, patterns: readonly string[]
   return null;
 }
 
+/** Page-load autofill boundary, fixed in code: HTTPS on `nicholasyan.site` or a subdomain, whatever the allowlist says. */
+export function isAutofillUrl(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl || !URL.canParse(rawUrl)) {
+    return false;
+  }
+  const { protocol, hostname } = new URL(rawUrl);
+  return protocol === "https:" && (hostname === "nicholasyan.site" || hostname.endsWith(".nicholasyan.site"));
+}
+
 /** Normalize a configured Vault origin URL (`https://...` or loopback `http://...`). */
 export function normalizeVaultOrigin(raw: string): string | null {
   const trimmed = raw.trim();

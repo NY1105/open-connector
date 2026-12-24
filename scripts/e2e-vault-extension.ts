@@ -42,10 +42,15 @@ interface PlaywrightPage {
     clip?: { x: number; y: number; width: number; height: number };
   }): Promise<Buffer>;
   on(event: "pageerror" | "console", handler: (arg: unknown) => void): void;
+  waitForFunction(fn: () => unknown, arg?: unknown, options?: { timeout?: number }): Promise<unknown>;
+  waitForTimeout(ms: number): Promise<void>;
   close(): Promise<void>;
 }
 
 interface PlaywrightLocator {
+  fill(value: string): Promise<void>;
+  isChecked(): Promise<boolean>;
+  screenshot(options: { path: string }): Promise<Buffer>;
   textContent(): Promise<string | null>;
   click(): Promise<void>;
   count(): Promise<number>;
@@ -85,6 +90,14 @@ let lastCookieHeaderOnList = "";
 let lastCookieHeaderOnReveal = "";
 
 const mockKeys = [
+  {
+    name: "OWNER_KEY",
+    scope: "personal",
+    folder: "artifacts/open-artifacts",
+    provider: "cloudflare_vault",
+    updated_at: "2026-12-24T00:00:00Z",
+    hint: "••••2c8e",
+  },
   {
     name: "KPI_WALL_TOKEN",
     scope: "personal",
@@ -323,6 +336,8 @@ try {
         allowedDomains: ["*.nicholasyan.site"],
         clipboardClearSeconds: 30,
         pinnedByHost: {},
+        // Sections 1-8 test the click-to-fill path alone. Section 9 turns this on.
+        autofillOnLoad: false,
       },
     });
   }, vaultOrigin);
@@ -596,6 +611,81 @@ try {
   assertEqual(counters.revealCalls, revealsBeforeSpoofs, "Lookalike hosts must never trigger a reveal");
   console.log("[e2e] PASS: lookalike domains blocked");
 
+  // 9. Page-load autofill, with no popup and no click.
+  await setAutofill(true);
+  const signIn = await openPage("alpha.nicholasyan.site", "/access-key");
+  await signIn.waitForFunction(() => document.querySelector("input")!.value !== "", undefined, { timeout: 5_000 });
+  assertEqual(await readInputs(signIn), `key=${TEST_SECRET_VALUE}`, "Access key page must fill on load");
+  assertEqual(await signIn.evaluate(() => document.title), "ready", "Autofill must never submit the form");
+  if (shotsDir) {
+    await signIn.setViewportSize({ width: 380, height: 120 });
+    await signIn.screenshot({ path: join(shotsDir, "autofill-on-load.png") });
+  }
+  await signIn.locator("input").fill("");
+  await signIn.evaluate(() => {
+    document.body.append("re-render");
+    history.pushState(null, "", "/other");
+  });
+  await signIn.waitForTimeout(1_000);
+  assertEqual(await readInputs(signIn), "key=", "A cleared field must stay empty");
+  await signIn.close();
+
+  const lateReact = await openPage("toon.nicholasyan.site", "/late-login");
+  await lateReact.waitForFunction(
+    () => document.getElementById("react-state")?.textContent?.includes("ocv_e2e"),
+    undefined,
+    { timeout: 8_000 },
+  );
+  const lateLogin = await readReactLogin(lateReact);
+  assertEqual(lateLogin.password, TEST_SECRET_VALUE, "A React form mounted after 1.5 s must fill");
+  assertEqual(lateLogin.username, "", "A lone access key must not enter the username field");
+  await lateReact.close();
+  console.log("[e2e] PASS: page-load autofill, late React mount, no refill after clearing, no submit");
+
+  const revealsBeforeRefusals = counters.revealCalls;
+  let listsBefore = counters.listCalls;
+  const refusals: [string, string][] = [
+    ["alpha.nicholasyan.site", "/not-login"],
+    ["alpha.nicholasyan.site", "/iframe"],
+    ["alpha.nicholasyan.site.evil.com", "/access-key"],
+    ["github.com", "/access-key"],
+    ["evil.com", "/frames-alpha"],
+  ];
+  for (const [host, path] of refusals) {
+    const page = await openPage(host, path);
+    await page.waitForTimeout(1_000);
+    const leaked = await page.evaluate(
+      (value: string) =>
+        [document, ...Array.from(document.querySelectorAll("iframe"), (frame) => frame.contentDocument)].some((doc) =>
+          Array.from(doc?.querySelectorAll("input") ?? []).some((input) => input.value === value),
+        ),
+      TEST_SECRET_VALUE,
+    );
+    assert(!leaked, `${host}${path} must not be autofilled`);
+    await page.close();
+  }
+  assertEqual(counters.listCalls, listsBefore, "Refused pages must never list Vault keys");
+
+  await setAutofill(false);
+  // The options page lists keys itself, for its connection pill.
+  listsBefore = counters.listCalls;
+  const switchedOff = await openPage("alpha.nicholasyan.site", "/access-key");
+  await switchedOff.waitForTimeout(1_000);
+  assertEqual(await readInputs(switchedOff), "key=", "The setting must turn autofill off");
+  await switchedOff.close();
+  assertEqual(counters.listCalls, listsBefore, "Autofill must not list Vault keys when off");
+  assertEqual(counters.revealCalls, revealsBeforeRefusals, "Refused pages must never reveal a key");
+  console.log("[e2e] PASS: no autofill in iframes, other sites, OTP/search/new-password fields, or when off");
+
+  requireBiometric = true;
+  await setAutofill(true);
+  const locked = await openPage("alpha.nicholasyan.site", "/access-key");
+  await locked.waitForTimeout(1_000);
+  assertEqual(await readInputs(locked), "key=", "A locked Vault must not fill");
+  await locked.close();
+  requireBiometric = false;
+  console.log("[e2e] PASS: a locked Vault stays silent");
+
   assert(pageErrors.length === 0, `Unexpected page/extension errors: ${pageErrors.join("; ")}`);
   console.log(
     `[e2e] ALL CHECKS PASSED (listCalls=${counters.listCalls}, revealCalls=${counters.revealCalls}, errors=0${shotsDir ? `, shots=${shotsDir}` : ""})`,
@@ -606,6 +696,29 @@ try {
   }
   server.close();
   await rm(tempRoot, { recursive: true, force: true });
+}
+
+async function openPage(host: string, path: string): Promise<PlaywrightPage> {
+  const page = await context!.newPage();
+  page.on("pageerror", (err) => pageErrors.push(`${host}: ${String(err)}`));
+  await page.goto(`https://${host}:${port}${path}`, { waitUntil: "load" });
+  return page;
+}
+
+/** Flip the real switch on the options page. */
+async function setAutofill(on: boolean): Promise<void> {
+  const page = await context!.newPage();
+  await page.setViewportSize({ width: 640, height: 900 });
+  await page.goto(`chrome-extension://${new URL(context!.serviceWorkers()[0].url()).host}/options.html`);
+  await page.waitForSelector(".domain-chip", { timeout: 10_000 });
+  const toggle = page.locator("#autofill-toggle");
+  assertEqual(await toggle.isChecked(), !on, "The switch must show the stored setting");
+  await toggle.click();
+  await page.waitForTimeout(300);
+  if (shotsDir && on) {
+    await page.locator("section:has(#autofill-toggle)").screenshot({ path: join(shotsDir, "options-autofill.png") });
+  }
+  await page.close();
 }
 
 /** Open a site, click the toolbar button on it (the real `activeTab` grant), and open the popup for that tab. */
@@ -815,6 +928,21 @@ function renderKnownSitePage(host: string, path: string): string | null {
   switch (path) {
     case "/login":
       return page(`<div id="root"></div><script>${reactLoginScript}</script>`);
+    case "/late-login":
+      return page(`<div id="root"></div><script>setTimeout(() => { ${reactLoginScript} }, 1500);</script>`);
+    case "/access-key":
+      return page(`<form><label for="key">Access key</label>
+        <input id="key" name="key" type="password" autocomplete="current-password" required autofocus /></form>
+        <script>
+          document.title = "ready";
+          document.querySelector("form").onsubmit = () => (document.title = "submitted");
+        </script>`);
+    case "/not-login":
+      return page(`<input type="search" name="token" /><input type="password" autocomplete="one-time-code" />
+        <input type="password" autocomplete="new-password" /><input type="password" value="mine" />
+        <input name="note" /><input type="password" style="display: none" />`);
+    case "/frames-alpha":
+      return page(`<iframe src="https://alpha.nicholasyan.site:${port}/access-key"></iframe>`);
     case "/readable":
     case "/readable?password":
       return page(`<input class="readable" id="auth-username" name="auth[username]" />

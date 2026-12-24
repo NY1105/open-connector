@@ -1,5 +1,7 @@
+import type { ChromeMessageSender } from "./chrome-types.ts";
 import type { FieldMatch, FieldRequest } from "./dom-filler.ts";
 import type {
+  AutofillResult,
   BackgroundRequest,
   CopyKeyResult,
   FillKeysResult,
@@ -10,7 +12,9 @@ import type {
 } from "./types.ts";
 
 import { injectedFillFields } from "./dom-filler.ts";
-import { matchAllowedDomain, parseTabLocation } from "./domains.ts";
+import { isAutofillUrl, matchAllowedDomain, parseTabLocation } from "./domains.ts";
+import { buildCredentialGroups, indexGroupsByKeyId } from "./groups.ts";
+import { rankVaultKeys } from "./ranking.ts";
 import {
   addAllowedDomain,
   clearSessionToken,
@@ -24,13 +28,21 @@ import {
 import { listVaultKeys, revealVaultSecret } from "./vault-client.ts";
 
 chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
-  // Accept messages strictly from our own extension pages (popup / options).
-  if (sender.id && sender.id !== chrome.runtime.id) {
+  const request = rawMessage as BackgroundRequest;
+  if (sender.id === chrome.runtime.id && request?.type === "AUTOFILL_PAGE") {
+    void autofillPage(sender)
+      .catch((): AutofillResult => ({ filled: false, retry: false }))
+      .then((result) => sendResponse(result));
+    return true;
+  }
+
+  // Everything else is for our own pages (popup / options) only. A content script lives in a web page's process,
+  // so it must never reach `COPY_KEY`, `FILL_KEYS` or the settings.
+  if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(""))) {
     sendResponse({ ok: false, code: "error", message: "Untrusted message sender." });
     return false;
   }
 
-  const request = rawMessage as BackgroundRequest;
   void handleBackgroundRequest(request)
     .then((result) => sendResponse(result))
     .catch((error: unknown) => {
@@ -207,9 +219,9 @@ async function inspectTabTargetField(tabId: number): Promise<TargetFieldSummary 
   }
 }
 
-async function runInTab(tabId: number, request: FieldRequest | null): Promise<FieldMatch[]> {
+async function runInTab(tabId: number, request: FieldRequest | null, documentId?: string): Promise<FieldMatch[]> {
   const results = await chrome.scripting.executeScript({
-    target: { tabId },
+    target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
     func: injectedFillFields,
     args: [request],
   });
@@ -246,16 +258,40 @@ async function fillKeysInTab(
     };
   }
 
+  return matchRevealAndWrite({
+    tabId: tab.id,
+    origin: location.origin,
+    keys,
+    vaultOrigin: settings.vaultOrigin,
+    token,
+  });
+}
+
+interface VerifiedFill {
+  tabId: number;
+  origin: string;
+  keys: VaultKeyIdentity[];
+  vaultOrigin: string;
+  token: string;
+  /** Set for a page-load fill: the exact document that asked. A page that navigated away is unreachable. */
+  autofillDocumentId?: string;
+}
+
+/** Fill a page whose URL the caller has already checked. */
+async function matchRevealAndWrite(fill: VerifiedFill): Promise<FillKeysResult> {
+  const { tabId, origin, keys, vaultOrigin, token, autofillDocumentId } = fill;
   const group = keys.length > 1;
-  const origin = location.origin;
+  const auto = autofillDocumentId !== undefined;
+  const run = (fields: FieldRequest["keys"]): Promise<FieldMatch[]> =>
+    runInTab(tabId, { origin, group, auto, keys: fields }, autofillDocumentId);
   try {
     // Match first, so only keys that have a field on this page are ever decrypted.
-    const matches = await runInTab(tab.id, { origin, group, keys: keys.map(({ name }) => ({ name })) });
+    const matches = await run(keys.map(({ name }) => ({ name })));
     const matchedNames = new Set(matches.map((match) => match.keyName));
     const matchedKeys = keys.filter((key) => matchedNames.has(key.name));
 
     const reveals = await Promise.all(
-      matchedKeys.map((key) => revealVaultSecret({ vaultOrigin: settings.vaultOrigin, bearerToken: token }, key)),
+      matchedKeys.map((key) => revealVaultSecret({ vaultOrigin, bearerToken: token }, key)),
     );
     const values: { name: string; value: string }[] = [];
     for (const [index, reveal] of reveals.entries()) {
@@ -265,7 +301,7 @@ async function fillKeysInTab(
       values.push({ name: matchedKeys[index].name, value: reveal.secret.value });
     }
 
-    const written = values.length > 0 ? await runInTab(tab.id, { origin, group, keys: values }) : [];
+    const written = values.length > 0 ? await run(values) : [];
     if (written.length === 0) {
       return {
         ok: false,
@@ -282,6 +318,50 @@ async function fillKeysInTab(
       message,
     };
   }
+}
+
+/**
+ * Page-load fill, asked for by the content script. The sender fields come from the browser, not from the message.
+ * Every check runs before the Vault is contacted. A locked or unreachable Vault ends in silence.
+ */
+async function autofillPage(sender: ChromeMessageSender): Promise<AutofillResult> {
+  const refused: AutofillResult = { filled: false, retry: false };
+  const { url, documentId } = sender;
+  const tabId = sender.tab?.id;
+  if (sender.frameId !== 0 || !documentId || tabId === undefined || !isAutofillUrl(url)) {
+    return refused;
+  }
+  if (sender.documentLifecycle && sender.documentLifecycle !== "active") {
+    return refused;
+  }
+  const [settings, token, tab] = await Promise.all([loadSettings(), loadSessionToken(), chrome.tabs.get(tabId)]);
+  const { origin, hostname } = new URL(url);
+  if (!settings.autofillOnLoad || !isAutofillUrl(tab.url) || new URL(tab.url).origin !== origin) {
+    return refused;
+  }
+  // The Vault's own pages hold forms for other services' keys, and an open Vault needs no sign-in.
+  if (!matchAllowedDomain(hostname, settings.allowedDomains) || origin === settings.vaultOrigin) {
+    return refused;
+  }
+
+  const list = await listVaultKeys({ vaultOrigin: settings.vaultOrigin, bearerToken: token });
+  if (!list.ok) {
+    return refused;
+  }
+  const top = rankVaultKeys(list.keys, { hostname, pinnedKeyId: settings.pinnedByHost[hostname] })[0];
+  if (!top?.matched) {
+    return refused;
+  }
+  const group = indexGroupsByKeyId(buildCredentialGroups(list.keys)).get(top.keyId);
+  const result = await matchRevealAndWrite({
+    tabId,
+    origin,
+    keys: group?.members ?? [top.item],
+    vaultOrigin: settings.vaultOrigin,
+    token,
+    autofillDocumentId: documentId,
+  });
+  return { filled: result.ok, retry: result.code === "no_target_input" };
 }
 
 async function copyKeyOnDemand(key: {

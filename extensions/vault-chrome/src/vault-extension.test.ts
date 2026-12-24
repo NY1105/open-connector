@@ -360,6 +360,7 @@ describe("zero-disk-secret storage guarantee", () => {
     expect(serializedSync).not.toContain("SHOULD_NEVER_BE_STORED");
     expect(Object.keys(sync.data.get(SYNC_SETTINGS_KEY) as Record<string, unknown>).sort()).toEqual([
       "allowedDomains",
+      "autofillOnLoad",
       "clipboardClearSeconds",
       "knownDomainsSeeded",
       "pinnedByHost",
