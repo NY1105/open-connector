@@ -266,6 +266,35 @@ describe("page-load autofill", () => {
     expect(requests).toBe(0);
   });
 
+  it.each([
+    "data:text/html,<input type=password>",
+    "data://alpha.nicholasyan.site/",
+    "blob:https://alpha.nicholasyan.site/0b1c",
+    "about:blank",
+    "",
+  ])("does not accept %s as an autofill URL", (url) => {
+    expect(isAutofillUrl(url)).toBe(false);
+  });
+
+  it.each([
+    ["www", ["apps/nicholasyan-site/local/DATABASE_URL"]],
+    ["brand-new-app", ["apps/nicholasyan-site/local/DATABASE_URL"]],
+    ["", ["apps/nicholasyan-site/local/DATABASE_URL"]],
+    ["eatwhat", ["apps/eatwhat/LINEAR_API_KEY", "apps/eatwhat/GEMINI_API_KEY", "apps/eatwhat/MAPS_API_KEY"]],
+    ["forex", ["apps/forex-leverager/AI_GATEWAY_API_KEY"]],
+    ["wkll", ["apps/wkll/NEON_API_KEY"]],
+    ["immich", ["apps/immich/IMMICH_API_KEY"]],
+  ])("reveals and writes nothing on '%s' when the app has no sign-in key", async (sub, paths) => {
+    vaultKeys = paths.map((path) => {
+      const cut = path.lastIndexOf("/");
+      return { ...base, folder: path.slice(0, cut), name: path.slice(cut + 1) };
+    });
+    const page = await open(`https://${sub ? `${sub}.` : ""}nicholasyan.site/`);
+    expect(values(page)).toEqual([""]);
+    expect(revealed).toEqual([]);
+    expect(scriptTargets).toEqual([]);
+  });
+
   it("contacts nothing on the Vault's own origin, a removed domain, or a tab that moved on", async () => {
     await open(`${vaultOrigin}/`);
     await open("https://alpha.nicholasyan.site/", { tabUrl: "https://toon.nicholasyan.site/" });
@@ -313,6 +342,10 @@ describe("page-load autofill", () => {
     ["a numeric code box", { name: "token", inputmode: "numeric" }],
     ["a new password", { type: "password", autocomplete: "new-password" }],
     ["a password confirmation", { type: "password", placeholder: "Confirm password" }],
+    [
+      "an optional token in a settings form",
+      { "type": "password", "id": "lv-tok-in", "aria-label": "Gateway token (optional)" },
+    ],
     ["a neutral field", { name: "owner_key_note" }],
     ["a lone email box", { type: "email", name: "email" }],
   ])("leaves %s alone and asks the Vault for nothing", async (_label, field) => {

@@ -164,7 +164,7 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
   const isSecretField = (el: Field): boolean => ["password", "token"].includes(kindOf(el));
 
   const notLoginWords =
-    /\b(otp\d*|one ?time|2 ?fa|mfa|totp|two factor|verification|security code|authenticator|captcha|pin|new|confirm|repeat)\b/;
+    /\b(otp\d*|one ?time|2 ?fa|mfa|totp|two factor|verification|security code|authenticator|captcha|pin|new|confirm|repeat|optional)\b/;
   const isAutofillable = (el: Field): boolean =>
     el.value === "" &&
     !(el.maxLength > 0 && el.maxLength <= 8) &&

@@ -29,11 +29,11 @@ Groups are derived from key names. Nothing extra is stored in the Vault.
 
 ## Auto-fill On Page Load
 
-On `https://*.nicholasyan.site`, an empty sign-in field is filled when the page loads, with the key (or its group) that ranks first for that host. Turn it off in Settings. It never submits the form.
+On `https://*.nicholasyan.site`, an empty sign-in field is filled when the page loads, with that host's sign-in key and its username. Turn it off in Settings. It never submits the form.
 
 - **Boundary:** HTTPS on `nicholasyan.site` and its subdomains, top-level frame only, and never a sandboxed document such as published user content. This is fixed in `isAutofillUrl` and checked in the service worker from browser-supplied sender data, before the Vault is contacted. The Vault's own origin is skipped.
 - **No secret in the content script:** It only reports that a field exists. The service worker writes the value into the exact document that asked.
-- **Matched keys only:** With no matched or pinned key, or with a locked Vault, nothing happens.
+- **Sign-in keys only:** `src/autofill-policy.ts` is stricter than the popup. The key must sit in this host's own folder, be named like a sign-in key (`OWNER_KEY`, `ADMIN_PASSWORD`, `ACCESS_KEY`), and have no equal. API keys, URLs and backend passwords never qualify. Pin a key to choose it yourself. Otherwise, or with a locked Vault, nothing happens.
 - **Fields:** Empty password, token and username/email fields. One-time-code, new-password, search and unlabelled fields are skipped.
 - **Once:** It looks for a late-rendered field for 5 seconds, fills once per page load or route, and leaves a field alone after you clear it.
 

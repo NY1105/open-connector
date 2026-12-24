@@ -90,14 +90,16 @@ let lastCookieHeaderOnList = "";
 let lastCookieHeaderOnReveal = "";
 
 const mockKeys = [
-  {
-    name: "OWNER_KEY",
-    scope: "personal",
-    folder: "artifacts/open-artifacts",
-    provider: "cloudflare_vault",
-    updated_at: "2026-12-24T00:00:00Z",
-    hint: "••••2c8e",
-  },
+  ...["apps/nicholasyan-site/local/DATABASE_URL", "apps/eatwhat/LINEAR_API_KEY", "apps/immich/DB_PASSWORD"].map(
+    (path) => ({
+      name: path.slice(path.lastIndexOf("/") + 1),
+      scope: "personal",
+      folder: path.slice(0, path.lastIndexOf("/")),
+      provider: "cloudflare_vault",
+      updated_at: "2026-12-24T00:00:00Z",
+      hint: "••••2c8e",
+    }),
+  ),
   {
     name: "KPI_WALL_TOKEN",
     scope: "personal",
@@ -682,8 +684,19 @@ try {
   assertEqual(counters.revealCalls, revealsBeforeRefusals, "Refused pages must never reveal a key");
   console.log("[e2e] PASS: no autofill in iframes, other sites, OTP/search/new-password fields, or when off");
 
-  requireBiometric = true;
   await setAutofill(true);
+  for (const host of ["www", "brand-new-app", "eatwhat", "immich"]) {
+    const listsBeforeHost = counters.listCalls;
+    const page = await openPage(`${host}.nicholasyan.site`, "/access-key");
+    await page.waitForTimeout(1_000);
+    assertEqual(await readInputs(page), "key=", `${host} has no sign-in key, so nothing may be filled`);
+    assertEqual(counters.listCalls, listsBeforeHost + 1, `${host} must have reached the key policy`);
+    await page.close();
+  }
+  assertEqual(counters.revealCalls, revealsBeforeRefusals, "A host without a sign-in key must reveal nothing");
+  console.log("[e2e] PASS: own hosts without a sign-in key get no other secret");
+
+  requireBiometric = true;
   const locked = await openPage("alpha.nicholasyan.site", "/access-key");
   await locked.waitForTimeout(1_000);
   assertEqual(await readInputs(locked), "key=", "A locked Vault must not fill");
@@ -946,6 +959,7 @@ function renderKnownSitePage(host: string, path: string): string | null {
     case "/not-login":
       return page(`<input type="search" name="token" /><input type="password" autocomplete="one-time-code" />
         <input type="password" autocomplete="new-password" /><input type="password" value="mine" />
+        <label for="lv">Gateway token (optional)</label><input type="password" id="lv" />
         <input name="note" /><input type="password" style="display: none" />`);
     case "/frames-alpha":
       return page(`<iframe src="https://alpha.nicholasyan.site:${port}/access-key"></iframe>`);

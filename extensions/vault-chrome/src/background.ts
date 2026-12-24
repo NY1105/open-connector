@@ -11,10 +11,9 @@ import type {
   VaultKeyIdentity,
 } from "./types.ts";
 
+import { pickAutofillKeys } from "./autofill-policy.ts";
 import { injectedFillFields } from "./dom-filler.ts";
 import { isAutofillUrl, matchAllowedDomain, parseTabLocation } from "./domains.ts";
-import { buildCredentialGroups, indexGroupsByKeyId } from "./groups.ts";
-import { rankVaultKeys } from "./ranking.ts";
 import {
   addAllowedDomain,
   clearSessionToken,
@@ -352,15 +351,14 @@ async function autofillPage(sender: ChromeMessageSender): Promise<AutofillResult
   if (!list.ok) {
     return refused;
   }
-  const top = rankVaultKeys(list.keys, { hostname, pinnedKeyId: settings.pinnedByHost[hostname] })[0];
-  if (!top?.matched) {
+  const keys = pickAutofillKeys(list.keys, { hostname, pinnedKeyId: settings.pinnedByHost[hostname] });
+  if (keys.length === 0) {
     return refused;
   }
-  const group = indexGroupsByKeyId(buildCredentialGroups(list.keys)).get(top.keyId);
   const result = await matchRevealAndWrite({
     tabId,
     origin,
-    keys: group?.members ?? [top.item],
+    keys,
     vaultOrigin: settings.vaultOrigin,
     token,
     autofillDocumentId: documentId,
