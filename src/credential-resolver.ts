@@ -4,6 +4,7 @@ import type { ResolvedCredential } from "./core/types.ts";
 import type { IOAuthCredentialRefresher } from "./oauth/oauth-credential-refresh-service.ts";
 
 import { ConnectionError } from "./connection-error.ts";
+import { optionalRecord, optionalString } from "./core/cast.ts";
 import { measureExecutionPhase } from "./core/execution-timing.ts";
 import { isCrossRequestEndedPromiseError } from "./core/promise-cache.ts";
 import { withProviderHttpDispatchResult } from "./providers/provider-runtime.ts";
@@ -16,7 +17,22 @@ interface CredentialResolverOptions {
   providerHttpDispatch?: ProviderHttpDispatchOptions;
 }
 
+interface OAuthRefreshLease {
+  owner: string;
+  expiresAt: number;
+}
+
+interface LeasedOAuthRefresh {
+  connection: StoredLocalConnection;
+  /** The stored credential without its lease, so the lease never reaches a provider or a saved result. */
+  spent: OAuthCredential;
+}
+
 const OAUTH_REFRESH_PERSIST_ATTEMPTS = 3;
+/** Outlives the 30 second token request deadline, so a refresh still in flight is never taken over. */
+const OAUTH_REFRESH_LEASE_MS = 60_000;
+const OAUTH_REFRESH_WAIT_MS = 15_000;
+const OAUTH_REFRESH_POLL_MS = 200;
 
 /**
  * Lays a refresh result onto the connection's current credential. A refresh owns the token
@@ -34,6 +50,7 @@ function mergeRefreshedOAuthCredential(
   }
   // A successful refresh proves the authorization is live, so a concurrent refusal's mark is stale.
   delete metadata.oauthReauthRequired;
+  delete metadata.oauthRefreshLease;
   return {
     ...current,
     accessToken: refreshed.accessToken,
@@ -94,10 +111,7 @@ export class CredentialResolver {
       throw new ConnectionError("connection_changed", "The connection is being disconnected.");
     const service = connection.service;
     if (credential.metadata.oauthReauthRequired === true) {
-      throw new ConnectionError(
-        "oauth_reauth_required",
-        `OAuth authorization is no longer valid. Reconnect ${service}.`,
-      );
+      throw reauthRequired(service);
     }
     if (!isOAuthCredentialExpired(credential)) {
       return credential;
@@ -150,44 +164,111 @@ export class CredentialResolver {
     });
   }
 
+  /**
+   * Refresh under a lease stored in the connection row. The in-memory single-flight only covers one
+   * instance; two Workers isolates spending the same single-use refresh token make the provider
+   * revoke the whole grant.
+   */
   private async refreshOAuthCredential(
     connection: StoredLocalConnection,
     credential: OAuthCredential,
     refresher: IOAuthCredentialRefresher,
   ): Promise<OAuthCredential> {
-    const selected = await this.store.get(connection.service, connection.connectionName);
-    if (this.disconnectingConnections.has(connection.id)) {
-      throw new ConnectionError("connection_changed", "The connection is being disconnected.");
+    const owner = crypto.randomUUID();
+    try {
+      const acquired = await this.acquireRefreshLease(connection, credential, owner);
+      return "spent" in acquired ? await this.refreshLeasedCredential(acquired, refresher) : acquired;
+    } catch (error) {
+      // A successful refresh already saved the row without the lease.
+      await this.releaseRefreshLease(connection, owner);
+      throw error;
     }
-    // Another request or instance finished this refresh after the caller read the row: use its tokens
-    // instead of failing a healthy connection. The caller's copy was expired, so an unexpired row is
-    // newer whether or not the provider rotated the refresh token. A reconnect carries a new
-    // authorization and still throws.
-    if (
-      selected?.source !== "saas" &&
-      selected?.id === connection.id &&
-      selected.credential.authType === "oauth2" &&
-      selected.credential.metadata.oauthAuthorizationId === credential.metadata.oauthAuthorizationId &&
-      selected.credential.metadata.oauthReauthRequired !== true &&
-      !isOAuthCredentialExpired(selected.credential)
-    ) {
-      return selected.credential;
+  }
+
+  /** Take the refresh lease, or return the credential another instance refreshed while this one waited. */
+  private async acquireRefreshLease(
+    connection: StoredLocalConnection,
+    credential: OAuthCredential,
+    owner: string,
+  ): Promise<LeasedOAuthRefresh | OAuthCredential> {
+    const deadline = Date.now() + OAUTH_REFRESH_WAIT_MS;
+    while (true) {
+      const selected = await this.store.get(connection.service, connection.connectionName);
+      if (this.disconnectingConnections.has(connection.id)) {
+        throw new ConnectionError("connection_changed", "The connection is being disconnected.");
+      }
+      if (
+        selected?.source === "saas" ||
+        selected?.id !== connection.id ||
+        selected.credential.authType !== "oauth2" ||
+        selected.credential.metadata.oauthAuthorizationId !== credential.metadata.oauthAuthorizationId
+      ) {
+        throw connectionChangedBeforeRefresh(connection.service);
+      }
+      const current = selected.credential;
+      if (current.metadata.oauthReauthRequired === true) throw reauthRequired(connection.service);
+      // Another request or instance finished this refresh after the caller read the row: use its tokens
+      // instead of failing a healthy connection. The caller's copy was expired, so an unexpired row is
+      // newer whether or not the provider rotated the refresh token. A reconnect carries a new
+      // authorization and throws above.
+      if (!isOAuthCredentialExpired(current)) return current;
+      if (current.accessToken !== credential.accessToken || current.refreshToken !== credential.refreshToken) {
+        throw connectionChangedBeforeRefresh(connection.service);
+      }
+
+      const lease = readOAuthRefreshLease(current);
+      if (lease?.owner === owner) {
+        return { connection: selected, spent: withoutOAuthRefreshLease(current) };
+      }
+      if (Date.now() >= deadline) {
+        throw new ConnectionError(
+          "oauth_token_refresh_failed",
+          `Another ${connection.service} OAuth refresh is still in progress. Retry the action.`,
+        );
+      }
+      if (!lease || lease.expiresAt <= Date.now()) {
+        const oauthRefreshLease: OAuthRefreshLease = { owner, expiresAt: Date.now() + OAUTH_REFRESH_LEASE_MS };
+        const claimed = await this.store.updateCredential(
+          { ...selected, credential: { ...current, metadata: { ...current.metadata, oauthRefreshLease } } },
+          true,
+        );
+        // The claim is decided by the revision fence; read the row again for the revision it was given.
+        if (claimed) continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, OAUTH_REFRESH_POLL_MS * (1 + Math.random())));
     }
-    if (
-      selected?.source === "saas" ||
-      selected?.id !== connection.id ||
-      selected.credential.authType !== "oauth2" ||
-      selected.credential.accessToken !== credential.accessToken ||
-      selected.credential.refreshToken !== credential.refreshToken ||
-      selected.credential.metadata.oauthAuthorizationId !== credential.metadata.oauthAuthorizationId
-    ) {
-      throw new ConnectionError(
-        "connection_not_found",
-        `${connection.service} connection changed before its OAuth credential could refresh.`,
-      );
+  }
+
+  /** Free the lease early when this owner still holds it. Best effort: an unreleased lease expires. */
+  private async releaseRefreshLease(connection: StoredLocalConnection, owner: string): Promise<void> {
+    try {
+      for (let attempt = 0; attempt < OAUTH_REFRESH_PERSIST_ATTEMPTS; attempt++) {
+        const current = await this.store.get(connection.service, connection.connectionName);
+        if (
+          current?.source === "saas" ||
+          current?.id !== connection.id ||
+          current.credential.authType !== "oauth2" ||
+          readOAuthRefreshLease(current.credential)?.owner !== owner ||
+          (await this.store.updateCredential(
+            { ...current, credential: withoutOAuthRefreshLease(current.credential) },
+            true,
+          ))
+        ) {
+          return;
+        }
+      }
+    } catch {
+      // The refresh outcome matters more than the cleanup, and the lease expiry covers it.
     }
+  }
+
+  private async refreshLeasedCredential(
+    leased: LeasedOAuthRefresh,
+    refresher: IOAuthCredentialRefresher,
+  ): Promise<OAuthCredential> {
+    const selected = leased.connection;
+    const spent = leased.spent;
     const { id, revision, service, connectionName } = selected;
-    const spent = selected.credential;
     let nextCredential: OAuthCredential;
     try {
       nextCredential = await withProviderHttpDispatchResult(
@@ -242,6 +323,29 @@ export class CredentialResolver {
 
 function oauthRefreshKey(connectionId: string, credential: OAuthCredential): string {
   return JSON.stringify([connectionId, credential.refreshToken, credential.metadata.oauthAuthorizationId]);
+}
+
+function readOAuthRefreshLease(credential: OAuthCredential): OAuthRefreshLease | undefined {
+  const lease = optionalRecord(credential.metadata.oauthRefreshLease);
+  const owner = optionalString(lease?.owner);
+  return owner && typeof lease?.expiresAt === "number" ? { owner, expiresAt: lease.expiresAt } : undefined;
+}
+
+function withoutOAuthRefreshLease(credential: OAuthCredential): OAuthCredential {
+  const metadata = { ...credential.metadata };
+  delete metadata.oauthRefreshLease;
+  return { ...credential, metadata };
+}
+
+function reauthRequired(service: string): ConnectionError {
+  return new ConnectionError("oauth_reauth_required", `OAuth authorization is no longer valid. Reconnect ${service}.`);
+}
+
+function connectionChangedBeforeRefresh(service: string): ConnectionError {
+  return new ConnectionError(
+    "connection_not_found",
+    `${service} connection changed before its OAuth credential could refresh.`,
+  );
 }
 
 export function isOAuthCredentialExpired(

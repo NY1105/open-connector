@@ -1484,9 +1484,11 @@ describe("ConnectionService", () => {
 
       const first = service.getCredential("example");
       await refresher.started();
+      const refreshing = (await store.get("example", "default"))!;
       expect(
         await store.updateCredential({
           ...original,
+          revision: refreshing.revision,
           credential: {
             ...expiredRotating,
             accessToken: "reconnected-token",
@@ -1520,9 +1522,15 @@ describe("ConnectionService", () => {
         setIfCurrentGeneration: memory.setIfCurrentGeneration.bind(memory),
         set: memory.set.bind(memory),
         updateCredential: async (input, refresh) => {
-          updates++;
-          // Every refresh write loses to a concurrent writer that keeps the spent credential.
-          if (refresh) await bumpRevision(memory, { racedWrites: updates });
+          // Every write of the refreshed tokens loses to a concurrent writer that keeps the spent credential.
+          if (
+            refresh &&
+            input.credential.authType === "oauth2" &&
+            input.credential.refreshToken !== "refresh-token-1"
+          ) {
+            updates++;
+            await bumpRevision(memory, { racedWrites: updates });
+          }
           return memory.updateCredential(input);
         },
         delete: memory.delete.bind(memory),
