@@ -21,6 +21,7 @@ export const ALLOWED_PERSISTENT_SETTING_FIELDS = new Set<keyof ExtensionSettings
   "clipboardClearSeconds",
   "pinnedByHost",
   "knownDomainsSeeded",
+  "autofillOnLoad",
 ]);
 
 export interface StorageBackend {
@@ -38,6 +39,7 @@ export function defaultExtensionSettings(): ExtensionSettings {
     clipboardClearSeconds: DEFAULT_CLIPBOARD_CLEAR_SECONDS,
     pinnedByHost: {},
     knownDomainsSeeded: true,
+    autofillOnLoad: true,
   };
 }
 
@@ -70,6 +72,7 @@ export async function saveSettings(
     clipboardClearSeconds: nextClipboardSeconds,
     pinnedByHost: nextPinned,
     knownDomainsSeeded: true,
+    autofillOnLoad: patch.autofillOnLoad ?? current.autofillOnLoad,
   };
 
   await storage.sync.set({ [SYNC_SETTINGS_KEY]: sanitized });
@@ -183,6 +186,7 @@ function parseStoredSettings(raw: unknown): ExtensionSettings {
     clipboardClearSeconds,
     pinnedByHost,
     knownDomainsSeeded: true,
+    autofillOnLoad: typeof record.autofillOnLoad === "boolean" ? record.autofillOnLoad : defaults.autofillOnLoad,
   };
 }
 

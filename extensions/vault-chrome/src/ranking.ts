@@ -30,6 +30,9 @@ const SUBDOMAIN_ALIASES: Readonly<Record<string, readonly string[]>> = {
   "forex": ["forex", "forex-leverager"],
   "eatwhat": ["eatwhat"],
   "wkll": ["wkll"],
+  // Both sit behind the shared auth-gate. Listing the app folder too would tie its old password with OWNER_KEY.
+  "alpha": ["alpha", "open-artifacts"],
+  "toon": ["toon", "open-artifacts"],
 };
 
 const GENERIC_SUBDOMAINS = new Set(["www", "app", "web", "prod", "dev", "staging", "local"]);

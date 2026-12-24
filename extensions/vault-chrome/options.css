@@ -204,6 +204,15 @@ body {
   font-family: var(--font-mono);
 }
 
+.toggle {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--success);
+  cursor: pointer;
+}
+
+.toggle:focus-visible,
 .text-input:focus-visible,
 .select-input:focus-visible,
 .btn:focus-visible {

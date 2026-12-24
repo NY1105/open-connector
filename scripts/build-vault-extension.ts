@@ -31,6 +31,7 @@ function parseOutDir(args: string[]): string | undefined {
 function bundleEntrypoints(targetDir: string): Promise<void> {
   const entrypoints = [
     join(extensionRoot, "src", "background.ts"),
+    join(extensionRoot, "src", "content.ts"),
     join(extensionRoot, "src", "popup.ts"),
     join(extensionRoot, "src", "options.ts"),
   ];

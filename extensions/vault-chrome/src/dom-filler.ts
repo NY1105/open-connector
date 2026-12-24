@@ -5,6 +5,11 @@ export interface FieldRequest {
   origin: string;
   /** Keys filled together as one credential group. Each goes only into a field that clearly asks for it. */
   group: boolean;
+  /**
+   * Page-load fill without a user action. Uses only empty password, token and identity fields of the top document,
+   * skips one-time codes and new passwords, needs a password or token field, and never moves focus.
+   */
+  auto?: boolean;
   /** Without a `value`, a key is only matched to its field. Nothing is written. */
   keys: { name: string; value?: string }[];
 }
@@ -16,7 +21,7 @@ export interface FieldMatch extends TargetFieldSummary {
 /**
  * Self-contained page function for `chrome.scripting.executeScript`: match keys to visible fields and write the
  * values that were given. Returns the matched keys only. With `null` it describes the likely target field.
- * Never reads field values.
+ * Never returns field values. An `auto` request only checks that a field is empty.
  *
  * Searches the top document, open shadow roots and same-origin iframes. A cross-origin iframe exposes no
  * `contentDocument`, so it can never be inspected or filled.
@@ -93,7 +98,7 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
 
   const collectFields = (root: Document | ShadowRoot): Field[] =>
     Array.from(root.querySelectorAll("*")).flatMap((el) => {
-      const inner = innerRoot(el);
+      const inner = request?.auto ? el.shadowRoot : innerRoot(el);
       return inner ? collectFields(inner) : isFillable(el) ? [el] : [];
     });
 
@@ -156,8 +161,19 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
     return accountWords.test(words) ? "identity" : "neutral";
   };
 
+  const isSecretField = (el: Field): boolean => ["password", "token"].includes(kindOf(el));
+
+  const notLoginWords =
+    /\b(otp\d*|one ?time|2 ?fa|mfa|totp|two factor|verification|security code|authenticator|captcha|pin|new|confirm|repeat|optional)\b/;
+  const isAutofillable = (el: Field): boolean =>
+    el.value === "" &&
+    !(el.maxLength > 0 && el.maxLength <= 8) &&
+    el.getAttribute("inputmode") !== "numeric" &&
+    !notLoginWords.test(wordsOf(el)) &&
+    (isSecretField(el) || kindOf(el) === "identity");
+
   const active = deepActiveElement();
-  const fields = collectFields(doc);
+  const fields = collectFields(doc).filter((el) => !request?.auto || isAutofillable(el));
 
   const summarize = (el: Field): TargetFieldSummary => ({
     found: true,
@@ -277,6 +293,9 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
           return el ? [[name, el] as const] : [];
         }),
       );
+  if (request.auto && ![...targets.values()].some(isSecretField)) {
+    return [];
+  }
   // Describe before writing: a page may re-render its labels as soon as the first value lands.
   const matches = [...targets].map(([keyName, el]) => ({ keyName, ...summarize(el) }));
   for (const { name, value } of request.keys) {
@@ -288,7 +307,7 @@ export function injectedFillFields(request: FieldRequest | null, doc: Document =
   function writeValue(target: Field, value: string): void {
     const view = target.ownerDocument.defaultView ?? window;
     const proto = typeOf(target) === "textarea" ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
-    target.focus();
+    if (!request?.auto) target.focus();
     // The native setter bypasses framework overrides on the element, so React sees a changed value on `input`.
     Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, value);
     // `composed` lets listeners outside a shadow root see the events, as they do for real typing.

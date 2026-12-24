@@ -17,6 +17,7 @@ const sessionTokenInput = document.getElementById("session-token-input") as HTML
 const clearTokenBtn = document.getElementById("clear-token-btn") as HTMLButtonElement;
 const authModeBadge = document.getElementById("auth-mode-badge") as HTMLSpanElement;
 const clipboardClearSelect = document.getElementById("clipboard-clear-select") as HTMLSelectElement;
+const autofillToggle = document.getElementById("autofill-toggle") as HTMLInputElement;
 const pinnedCard = document.getElementById("pinned-card") as HTMLElement;
 const pinnedList = document.getElementById("pinned-list") as HTMLUListElement;
 
@@ -36,6 +37,7 @@ function renderSettings(response: SettingsResponse): void {
   currentSettings = response.settings;
   vaultOriginInput.value = response.settings.vaultOrigin;
   clipboardClearSelect.value = String(response.settings.clipboardClearSeconds);
+  autofillToggle.checked = response.settings.autofillOnLoad;
 
   authModeBadge.textContent = !response.hasSessionToken
     ? "Session cookie"
@@ -201,6 +203,14 @@ clipboardClearSelect.addEventListener("change", async () => {
   const saved = await sendBackground<SettingsResponse>({
     type: "SAVE_SETTINGS",
     settings: { clipboardClearSeconds: Number.isFinite(seconds) ? seconds : 30 },
+  });
+  renderSettings(saved);
+});
+
+autofillToggle.addEventListener("change", async () => {
+  const saved = await sendBackground<SettingsResponse>({
+    type: "SAVE_SETTINGS",
+    settings: { autofillOnLoad: autofillToggle.checked },
   });
   renderSettings(saved);
 });
