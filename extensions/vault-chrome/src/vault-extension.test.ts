@@ -316,6 +316,26 @@ describe("subdomain-to-Vault-folder ranking", () => {
     expect(tokens.primaryTokens).toContain("finance");
     expect(tokens.primaryTokens).toContain("pft");
   });
+
+  it.each([
+    ["alpha.nicholasyan.site", ["alpha", "open-artifacts"], 183],
+    ["toon.nicholasyan.site", ["toon", "open-artifacts"], 0],
+  ])("ranks the shared auth-gate owner key above older app passwords on %s", (hostname, tokens, oldScore) => {
+    expect(extractHostTokens(hostname).primaryTokens).toEqual(tokens);
+
+    const base = { scope: "personal", provider: "cloudflare_vault", updated_at: "", hint: "••••" } as const;
+    const app = hostname.startsWith("alpha.") ? "alpha-factory" : "toonflow";
+    const keys: VaultKeyMetadata[] = [
+      ...sampleKeys,
+      { ...base, folder: `apps/${app}`, name: "BASIC_AUTH_PASSWORD" },
+      { ...base, folder: "apps/auth-gate", name: "AUTH_KEY_SHA256" },
+    ];
+    const ranked = rankVaultKeys(keys, { hostname });
+    const scoreOf = (name: string) => ranked.find((entry) => entry.item.name === name)?.score;
+    expect(ranked[0]).toMatchObject({ item: { folder: "artifacts/open-artifacts", name: "OWNER_KEY" }, score: 213 });
+    expect(scoreOf("BASIC_AUTH_PASSWORD")).toBe(oldScore);
+    expect(scoreOf("AUTH_KEY_SHA256")).toBe(0);
+  });
 });
 
 describe("zero-disk-secret storage guarantee", () => {
