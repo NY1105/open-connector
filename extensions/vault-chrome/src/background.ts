@@ -331,11 +331,15 @@ async function autofillPage(sender: ChromeMessageSender): Promise<AutofillResult
   if (sender.frameId !== 0 || !documentId || tabId === undefined || !isAutofillUrl(url)) {
     return refused;
   }
+  const { origin, hostname } = new URL(url);
+  // Published user content is served sandboxed from our own hosts, so its URL looks trusted. Its origin does not.
+  if (sender.origin !== origin) {
+    return refused;
+  }
   if (sender.documentLifecycle && sender.documentLifecycle !== "active") {
     return refused;
   }
   const [settings, token, tab] = await Promise.all([loadSettings(), loadSessionToken(), chrome.tabs.get(tabId)]);
-  const { origin, hostname } = new URL(url);
   if (!settings.autofillOnLoad || !isAutofillUrl(tab.url) || new URL(tab.url).origin !== origin) {
     return refused;
   }

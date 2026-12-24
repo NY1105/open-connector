@@ -31,7 +31,7 @@ Groups are derived from key names. Nothing extra is stored in the Vault.
 
 On `https://*.nicholasyan.site`, an empty sign-in field is filled when the page loads, with the key (or its group) that ranks first for that host. Turn it off in Settings. It never submits the form.
 
-- **Boundary:** HTTPS on `nicholasyan.site` and its subdomains, top-level frame only. This is fixed in `isAutofillUrl` and checked in the service worker from browser-supplied sender data, before the Vault is contacted. The Vault's own origin is skipped.
+- **Boundary:** HTTPS on `nicholasyan.site` and its subdomains, top-level frame only, and never a sandboxed document such as published user content. This is fixed in `isAutofillUrl` and checked in the service worker from browser-supplied sender data, before the Vault is contacted. The Vault's own origin is skipped.
 - **No secret in the content script:** It only reports that a field exists. The service worker writes the value into the exact document that asked.
 - **Matched keys only:** With no matched or pinned key, or with a locked Vault, nothing happens.
 - **Fields:** Empty password, token and username/email fields. One-time-code, new-password, search and unlabelled fields are skipped.

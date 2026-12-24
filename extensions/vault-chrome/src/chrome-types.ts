@@ -28,6 +28,8 @@ export interface ChromeScriptingExecuteOptions<Args extends unknown[], Result> {
 export interface ChromeMessageSender {
   id?: string;
   url?: string;
+  /** Real security origin: `null` as a string for a sandboxed document, whatever its URL is. */
+  origin?: string;
   tab?: ChromeTab;
   frameId?: number;
   documentId?: string;

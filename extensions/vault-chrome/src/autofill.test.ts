@@ -148,6 +148,7 @@ async function open(url: string, { fields = [accessKey], sender, tabUrl = url, p
       documentId: "doc-1",
       documentLifecycle: "active",
       url,
+      origin: new URL(url).origin,
       tab: { id: 7 },
       ...sender,
     })) as typeof chrome.runtime.sendMessage;
@@ -241,7 +242,13 @@ describe("page-load autofill", () => {
     expect(isAutofillUrl(url)).toBe(false);
     expect(values(await open(url))).toEqual([""]);
     // The page is trusted no more when only the tab, or only the sender, looks right.
-    expect(values(await open(url, { sender: { url: "https://alpha.nicholasyan.site/" } }))).toEqual([""]);
+    expect(
+      values(
+        await open(url, {
+          sender: { url: "https://alpha.nicholasyan.site/", origin: "https://alpha.nicholasyan.site" },
+        }),
+      ),
+    ).toEqual([""]);
     expect(values(await open(url, { tabUrl: "https://alpha.nicholasyan.site/" }))).toEqual([""]);
     expect(requests).toBe(0);
   });
@@ -249,6 +256,8 @@ describe("page-load autofill", () => {
   it.each([
     ["an iframe", { frameId: 3 }],
     ["an unknown frame", { frameId: undefined }],
+    ["a sandboxed document with user content", { origin: "null" }],
+    ["an unknown origin", { origin: undefined }],
     ["an unknown document", { documentId: undefined }],
     ["a prerendered document", { documentLifecycle: "prerender" }],
     ["no tab", { tab: undefined }],

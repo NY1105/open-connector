@@ -265,6 +265,10 @@ const server = createHttpsServer({ key: cert.key, cert: cert.cert }, (req, res) 
   }
   const sitePage = renderKnownSitePage(host, url.pathname + url.search);
   if (sitePage) {
+    if (url.pathname === "/sandboxed") {
+      // Published user content on an own host: right URL, top-level frame, but an opaque origin.
+      res.setHeader("content-security-policy", "sandbox allow-scripts allow-forms");
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(sitePage);
     return;
@@ -647,6 +651,7 @@ try {
   const refusals: [string, string][] = [
     ["alpha.nicholasyan.site", "/not-login"],
     ["alpha.nicholasyan.site", "/iframe"],
+    ["artifacts.nicholasyan.site", "/sandboxed"],
     ["alpha.nicholasyan.site.evil.com", "/access-key"],
     ["github.com", "/access-key"],
     ["evil.com", "/frames-alpha"],
@@ -931,6 +936,7 @@ function renderKnownSitePage(host: string, path: string): string | null {
     case "/late-login":
       return page(`<div id="root"></div><script>setTimeout(() => { ${reactLoginScript} }, 1500);</script>`);
     case "/access-key":
+    case "/sandboxed":
       return page(`<form><label for="key">Access key</label>
         <input id="key" name="key" type="password" autocomplete="current-password" required autofocus /></form>
         <script>
