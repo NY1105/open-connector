@@ -3,6 +3,7 @@ import type { ActionPolicyService } from "../core/action-policy.ts";
 import type { ProviderHttpDispatchOptions } from "../core/provider-http-dispatch.ts";
 import type { ProviderNetworkPolicy } from "../core/provider-network-policy.ts";
 import type { RuntimeLogger, TransitFileUpload } from "../core/types.ts";
+import type { KeepAlive } from "../credential-resolver.ts";
 import type { McpOAuthClientMetadata } from "../custom-mcp/definition.ts";
 import type { IProviderLoader } from "../providers/provider-loader.ts";
 import type { VaultCrypto } from "../vault/vault-crypto.ts";
@@ -51,6 +52,8 @@ export interface ConnectAppOptions {
   customProviderServices?: readonly string[];
   providerLoader: IProviderLoader;
   providerHttpDispatch?: ProviderHttpDispatchOptions;
+  /** Keeps an OAuth refresh running after its client disconnects; needed where the host cancels the request. */
+  keepAlive?: KeepAlive;
   runtimeDatabase: RuntimeDatabase;
   transitFiles: ITransitFileService;
   uploadTransitFile?: (request: Request) => Promise<TransitFileUpload>;
@@ -181,6 +184,7 @@ export async function createConnectApp(options: ConnectAppOptions): Promise<Conn
   const connections = new ConnectionService({
     onConnected: (summary, credential) => customMcp.connectionSaved(summary, credential),
     providerHttpDispatch: options.providerHttpDispatch,
+    keepAlive: options.keepAlive,
     catalog,
     oauthCredentials: new OAuthCredentialRefreshService(oauthClientConfigs, providerLoader),
     providerLoader,

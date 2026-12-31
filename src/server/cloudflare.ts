@@ -8,6 +8,7 @@ import type { ConnectApp } from "./connect-app.ts";
 import type { Logger } from "./logger.ts";
 import type { ISecretCodec } from "./secrets/secret-codec-core.ts";
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ActionPolicyService, parseActionPolicyList } from "../core/action-policy.ts";
 import { PromiseCache } from "../core/promise-cache.ts";
 import { parseEgressTrustedHosts, parsePrivateNetworkAccessFlag } from "../core/request.ts";
@@ -69,6 +70,8 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
   const catalogCache = new PromiseCache<CatalogStore>();
   const appCache = new PromiseCache<ConnectApp>();
   const mcpOAuthCache = new PromiseCache<McpOAuthHandler>();
+  // The app is cached per isolate, so each request supplies its own execution context.
+  const executionContexts = new AsyncLocalStorage<CloudflareExecutionContext>();
 
   async function fetchRuntime(
     request: Request,
@@ -115,6 +118,7 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
       },
       catalog,
       providerLoader: new ProviderLoader(modules),
+      keepAlive: (work) => executionContexts.getStore()?.waitUntil(work),
       runtimeDatabase: new D1RuntimeDatabase(env.DB, {
         secretCodec,
         runLimit: readPositiveInteger(env.OOMOL_CONNECT_RUN_LIMIT, DEFAULT_RUN_LIMIT),
@@ -251,9 +255,9 @@ export function createCloudflareWorker(options: CloudflareWorkerOptions = {}): C
           const { createMcpOAuthHandler } = await import("./cloudflare/mcp-oauth.ts");
           return createMcpOAuthHandler(origin, fetchRuntime);
         });
-        return oauth.fetch(request, env, ctx);
+        return executionContexts.run(ctx, () => oauth.fetch(request, env, ctx));
       }
-      return fetchRuntime(request, env, ctx);
+      return executionContexts.run(ctx, () => fetchRuntime(request, env, ctx));
     },
   };
 }

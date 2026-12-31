@@ -15,7 +15,11 @@ interface CredentialResolverOptions {
   store: IConnectionStore;
   oauthCredentials?: IOAuthCredentialRefresher;
   providerHttpDispatch?: ProviderHttpDispatchOptions;
+  keepAlive?: KeepAlive;
 }
+
+/** Lets work outlive the request that started it, on hosts that cancel a request when its client disconnects. */
+export type KeepAlive = (work: Promise<unknown>) => void;
 
 interface OAuthRefreshLease {
   owner: string;
@@ -67,6 +71,7 @@ export class CredentialResolver {
   private readonly store: IConnectionStore;
   private readonly oauthCredentials?: IOAuthCredentialRefresher;
   private readonly providerHttpDispatch?: ProviderHttpDispatchOptions;
+  private readonly keepAlive?: KeepAlive;
   private readonly oauthCredentialRefreshes = new Map<string, Promise<OAuthCredential>>();
   private readonly disconnectingConnections = new Set<string>();
 
@@ -74,6 +79,7 @@ export class CredentialResolver {
     this.store = options.store;
     this.oauthCredentials = options.oauthCredentials;
     this.providerHttpDispatch = options.providerHttpDispatch;
+    this.keepAlive = options.keepAlive;
   }
 
   async resolve(connection: StoredLocalConnection): Promise<ResolvedCredential> {
@@ -154,6 +160,9 @@ export class CredentialResolver {
 
       const refresh = this.refreshOAuthCredential(connection, credential, refresher);
       this.oauthCredentialRefreshes.set(refreshKey, refresh);
+      // A client that disconnects mid-refresh must not cancel it: the provider may already have spent the
+      // single-use refresh token, and the next refresh would replay it and lose the whole grant.
+      this.keepAlive?.(refresh.catch(() => undefined));
       try {
         return await refresh;
       } finally {
