@@ -21,6 +21,7 @@ import type {
   ResolvedCredential,
   RuntimeLogger,
 } from "./core/types.ts";
+import type { KeepAlive } from "./credential-resolver.ts";
 import type { MarketplacePricing, MarketplaceService } from "./marketplace/marketplace-service.ts";
 import type { IOAuthCredentialRefresher, OAuthRevocationOutcome } from "./oauth/oauth-credential-refresh-service.ts";
 import type { IProviderLoader } from "./providers/provider-loader.ts";
@@ -85,6 +86,7 @@ export interface ConnectWithoutAuthInput {
 
 export interface ConnectionServiceOptions {
   providerHttpDispatch?: ProviderHttpDispatchOptions;
+  keepAlive?: KeepAlive;
   catalog: CatalogStore;
   oauthCredentials?: IOAuthCredentialRefresher;
   providerLoader: IProviderLoader;

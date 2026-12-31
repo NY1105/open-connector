@@ -88,6 +88,41 @@ describe("OAuth refresh lease", () => {
     expect(provider.refresh.mock.calls[0]?.[1]).not.toHaveProperty("metadata.oauthRefreshLease");
   });
 
+  it("hands the host one promise that settles only after the rotated token is saved", async () => {
+    const provider = createRotatingProvider();
+    const { store } = createIsolate(provider.refresh);
+    const kept: Promise<unknown>[] = [];
+    const resolver = new CredentialResolver({
+      store,
+      oauthCredentials: { refresh: provider.refresh },
+      keepAlive: (work) => void kept.push(work),
+    });
+    const connection = await store.set(service, "default", expired);
+
+    // The client is gone: only the promise given to the host is awaited.
+    void resolver.resolve(connection);
+    await vi.waitFor(() => expect(kept).toHaveLength(1));
+    await kept[0];
+
+    expect((await store.get(service, "default"))?.credential).toMatchObject({ refreshToken: "refresh-token-2" });
+  });
+
+  it("does not reject the promise given to the host when the refresh fails", async () => {
+    const provider = createRotatingProvider();
+    provider.state.revoked = true;
+    const { store } = createIsolate(provider.refresh);
+    const kept: Promise<unknown>[] = [];
+    const resolver = new CredentialResolver({
+      store,
+      oauthCredentials: { refresh: provider.refresh },
+      keepAlive: (work) => void kept.push(work),
+    });
+    const connection = await store.set(service, "default", expired);
+
+    await expect(resolver.resolve(connection)).rejects.toMatchObject({ code: "oauth_reauth_required" });
+    await expect(kept[0]).resolves.toBeUndefined();
+  });
+
   it("takes over an expired lease left by a crashed isolate", async () => {
     const provider = createRotatingProvider();
     const isolate = createIsolate(provider.refresh);

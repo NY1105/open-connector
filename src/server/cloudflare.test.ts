@@ -69,6 +69,87 @@ describe("cloudflare worker", () => {
     }
   });
 
+  it("keeps an OAuth refresh alive after the MCP client that triggered it disconnects", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const binding = new SqliteD1Database();
+    const encryptionKey = "refresh-keepalive-key";
+    const database = new D1RuntimeDatabase(binding, { secretCodec: await createWorkerSecretCodec(encryptionKey) });
+    await database.customMcpStore.create(
+      {
+        service: "rotating",
+        displayName: "Rotating",
+        endpoint: "https://mcp.example.com/mcp",
+        transport: "streamable_http",
+        auth: {
+          type: "oauth2",
+          definition: {
+            type: "oauth2",
+            authorizationUrl: "https://mcp.example.com/oauth/authorize",
+            tokenUrl: "https://mcp.example.com/oauth/token",
+            scopes: [],
+            tokenEndpointAuthMethod: "none",
+          },
+        },
+        enabled: true,
+        revision: "revision-1",
+      },
+      { service: "rotating", clientId: "client", clientSecret: "", extra: {}, secretExtra: {} },
+    );
+    await database.connectionStore.set("rotating", "default", {
+      authType: "oauth2",
+      accessToken: "access-token-1",
+      refreshToken: "refresh-token-1",
+      tokenType: "Bearer",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+      profile: { accountId: "account", displayName: "Account", grantedScopes: [] },
+      metadata: {},
+    });
+    let respond = (_response: Response): void => {};
+    const tokenRequest = vi.fn(() => new Promise<Response>((resolve) => (respond = resolve)));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) =>
+        String(input) === "https://mcp.example.com/oauth/token" ? tokenRequest() : new Response(null, { status: 404 }),
+      ),
+    );
+    const kept: Promise<unknown>[] = [];
+    try {
+      const disconnected = worker.fetch(
+        new Request("https://refresh-keepalive.example.com/mcp", {
+          method: "POST",
+          headers: {
+            "authorization": "Bearer test-mcp-token",
+            "accept": "application/json, text/event-stream",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/list", params: {} }),
+        }),
+        {
+          ...createEnv(),
+          DB: binding,
+          OOMOL_CONNECT_RUNTIME_TOKEN: "test-mcp-token",
+          OOMOL_CONNECT_ENCRYPTION_KEY: encryptionKey,
+        },
+        { waitUntil: (promise) => void kept.push(promise), passThroughOnException() {} },
+      );
+      await vi.waitFor(() => expect(tokenRequest).toHaveBeenCalledOnce());
+      respond(Response.json({ access_token: "access-token-2", refresh_token: "refresh-token-2", expires_in: 3600 }));
+      // Only what the host was told to keep is awaited, as after a real disconnect.
+      await Promise.all(kept);
+
+      expect((await database.connectionStore.get("rotating", "default"))?.credential).toMatchObject({
+        accessToken: "access-token-2",
+        refreshToken: "refresh-token-2",
+      });
+      // Application warm-up and the refresh.
+      expect(kept).toHaveLength(2);
+      await disconnected;
+    } finally {
+      vi.unstubAllGlobals();
+      binding.close();
+    }
+  });
+
   it("does not reuse an application with a different network policy", async () => {
     const policies: unknown[] = [];
     vi.spyOn(MarketplaceService.prototype, "initialize").mockImplementation(async () => {
